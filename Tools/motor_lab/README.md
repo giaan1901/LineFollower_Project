@@ -1,5 +1,45 @@
 # Motor Lab: ST-LINK capture and transfer function
 
+## Export encoders for MATLAB
+
+Connect and power the board and ST-LINK, close other debug sessions, and
+secure the wheels before running:
+
+    python Tools/motor_lab/autorun.py
+
+This flashes the existing Debug ELF and runs BOTH motors: 1 second stopped,
+8 seconds at 80% PWM, then 3 seconds stopped. Build Debug in CubeIDE first
+if firmware sources have changed. The measured encoder data are saved to
+`motor_captures/<timestamp>/response.csv`, even if the Python model fit fails.
+An ST-LINK connection failure produces diagnostic logs but no measured CSV.
+
+CSV columns include interval end time `time_ms`, interval length `dt_ms`,
+PWM fractions `left_pwm`/`right_pwm`, signed encoder increments, raw 16-bit
+counter values, and `left_counts_s`/`right_counts_s`. Speeds use actual interval
+lengths and handle counter wraparound in firmware. RPM columns are empty
+unless actual quadrature counts per output-shaft revolution are supplied:
+
+    python Tools/motor_lab/autorun.py --left-cpr 1320 --right-cpr 1320
+
+1320 is an example only; use your measured/specification value.
+Without CPR, identify PWM fraction to counts/s directly.
+
+In MATLAB, with System Identification Toolbox:
+
+    addpath('Tools/motor_lab')
+    models = identify_motor_csv; % Choose the measured response.csv
+
+The script fits one continuous-time pole for each motor, displays measured
+versus modeled response, and saves `matlab_models.mat` beside the CSV. It
+removes baseline speed and excludes braking data. It requires uniform sampling
+and rejects timing gaps rather than silently treating them as fixed-rate data.
+Encoder speed is averaged over each measurement interval; a rise near the
+10 ms sample period cannot resolve a reliable fast time constant.
+
+To export an existing raw capture without moving motors:
+
+    python Tools/motor_lab/autorun.py --input path/to/capture.bin
+
 Run from the project folder:
 
     python Tools/motor_lab/app.py

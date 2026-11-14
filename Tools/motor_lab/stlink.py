@@ -29,10 +29,10 @@ def discover(name):
     raise FileNotFoundError(f"{name} not found. Install STM32CubeIDE/CubeProgrammer.")
 
 
-def run(command, timeout=20):
+def run(command, timeout=20, cwd=None):
     result = subprocess.run([str(v) for v in command], capture_output=True,
                             text=True, errors="replace", timeout=timeout,
-                            creationflags=HIDDEN)
+                            creationflags=HIDDEN, cwd=cwd)
     if result.returncode:
         raise RuntimeError(result.stdout + result.stderr)
     return result.stdout + result.stderr
@@ -78,7 +78,9 @@ def capture(folder, mode, duty, duration, log):
         "if app_motor_test_status.log_full",
         '  echo ERROR: Capture buffer full\\n', "  quit 2", "end",
         "if app_motor_test_status.log_count == 0", "  quit 3", "end",
-        f"dump binary memory {quote(binary)} &app_motor_step_log[0] &app_motor_step_log[app_motor_test_status.log_count]",
+        # GDB dump treats quotes as part of its filename on this Windows build.
+        # Run GDB in the capture directory and use a simple, unquoted basename.
+        "dump binary memory capture.bin &app_motor_step_log[0] &app_motor_step_log[app_motor_test_status.log_count]",
         "set variable app_motor_test_config.armed = 0",
         "detach", "quit",
     ]) + "\n", encoding="utf-8")
@@ -104,7 +106,7 @@ def capture(folder, mode, duty, duration, log):
                 raise TimeoutError("Server not ready; see server.log.")
             log("Flashing firmware and running both motors. Allow the test to finish.")
             output = run([gdb, "--batch", "-nx", "-x", script],
-                         timeout=duration/1000 + 45)
+                         timeout=duration/1000 + 45, cwd=folder)
             (folder / "gdb.log").write_text(output, encoding="utf-8")
             if "CAPTURE_DONE" not in output or not binary.exists():
                 raise RuntimeError("Capture did not finish. See gdb.log.")

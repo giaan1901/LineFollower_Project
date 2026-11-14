@@ -1,0 +1,12 @@
+{
+  "settings": {
+    "mode": "step",
+    "duty_permille": 800,
+    "duration_ms": 8000
+  },
+  "counts_per_rev": [
+    0,
+    0
+  ],
+  "results": []
+}
