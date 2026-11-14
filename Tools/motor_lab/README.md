@@ -1,6 +1,35 @@
 # Motor Lab: ST-LINK capture and transfer function
 
+## Multi-step experiment (default)
+
+Firmware now defaults to a single 0/40/80/30/60/0 percent sequence on reset.
+The initial and final zero stages last 2 seconds each. Each powered stage
+lasts 2 seconds by default; encoders are sampled every 10 ms (1200 samples).
+Build Debug after updating firmware, then capture with:
+
+    python Tools/motor_lab/autorun.py --mode multistep --stage-ms 2000
+
+Use `--stage-ms 1500` for 1.5 seconds per powered level. Multistep levels are
+fixed; `--duty-percent` applies only to step/ramp. GUI also offers multistep;
+its Duration is the total powered duration (6..8 seconds, divided by four),
+and Duty is ignored in that mode. Reset repeats the sequence.
+Run `plot_motor_response.m` in MATLAB for the newest CSV and model fit.
+The fit uses all four powered levels and excludes the final stopped stage.
+Single step remains available with `--mode step`.
+
+Older step-only instructions below require `--mode step` explicitly.
+
 ## Export encoders for MATLAB
+
+To change the rectangular PWM input pulse, for example to 50% for 1 second:
+
+    python Tools/motor_lab/autorun.py --duty-percent 50 --duration-ms 1000
+
+Both motors receive the same pulse after a 1 second stopped baseline, then
+remain stopped for 3 seconds while encoder deceleration is recorded. Duty is
+adjustable from 0.1 to 80 percent; pulse width from 1000 to 10000 ms.
+No firmware rebuild is needed to change these run-time settings.
+Run `plot_motor_response.m` in MATLAB to plot the newest successful CSV.
 
 Connect and power the board and ST-LINK, close other debug sessions, and
 secure the wheels before running:

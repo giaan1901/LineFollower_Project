@@ -48,8 +48,10 @@ def quote(path):
 
 
 def capture(folder, mode, duty, duration, log):
-    if mode not in ("step", "ramp") or not 1 <= duty <= 800 or not 1000 <= duration <= 10000:
-        raise ValueError("Use step/ramp, 0.1..80% duty and 1..10 seconds.")
+    if mode not in ("step", "ramp", "multistep") or not 1 <= duty <= 800 or not 1000 <= duration <= 10000:
+        raise ValueError("Use step/ramp/multistep, 0.1..80% duty and 1..10 seconds.")
+    if mode == "multistep" and (not 6000 <= duration <= 8000 or duration % 4):
+        raise ValueError("Multistep needs four equal stages of 1500..2000 ms.")
     elf = ROOT / "Debug/LineFollower_Project.elf"
     if not elf.exists():
         raise FileNotFoundError("Build the Debug firmware in CubeIDE first.")
@@ -69,7 +71,7 @@ def capture(folder, mode, duty, duration, log):
         "monitor reset", "load", "compare-sections", "monitor reset",
         "tbreak App_MotorTest_Update", "continue",
         "set variable app_motor_test_config.armed = 0",
-        f"set variable app_motor_test_config.mode = {0 if mode == 'step' else 1}",
+        f"set variable app_motor_test_config.mode = {dict(step=0, ramp=1, multistep=2)[mode]}",
         f"set variable app_motor_test_config.duty_permille = {duty}",
         f"set variable app_motor_test_config.duration_ms = {duration}",
         "tbreak App_MotorTest_Complete",

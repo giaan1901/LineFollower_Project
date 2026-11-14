@@ -7,7 +7,7 @@ from model import RECORD, export_csv, fit, read_log
 
 class IdentificationTests(unittest.TestCase):
     def test_quantized_step_and_ramp(self):
-        for mode in ("step", "ramp"):
+        for mode in ("step", "ramp", "multistep"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temp:
                 path = Path(temp)/"capture.bin"
                 generate(path, mode)

@@ -9,6 +9,8 @@
 #define APP_RAMP_DURATION_MS 10000U
 #define APP_STEP_HOLD_MS 8000U
 #define APP_STEP_STOP_MS 3000U
+#define APP_MULTISTEP_BASELINE_MS 2000U
+#define APP_MULTISTEP_STOP_MS 2000U
 #define APP_STEP_LOG_CAPACITY 1500U
 /* Set actual x4 counts per OUTPUT shaft revolution. Zero means unknown. */
 #define APP_LEFT_COUNTS_PER_REV 0U
@@ -17,9 +19,9 @@
 /* Written by Motor Lab while stopped at the first Update call. */
 typedef struct {
   uint32_t armed;
-  uint32_t mode; /* 0 = step, 1 = ramp. */
+  uint32_t mode; /* 0 = step, 1 = ramp, 2 = 40/80/30/60% multistep. */
   uint32_t duty_permille;
-  uint32_t duration_ms;
+  uint32_t duration_ms; /* Multistep: total of four equal powered stages. */
 } App_MotorTestConfig;
 extern volatile App_MotorTestConfig app_motor_test_config;
 void App_MotorTest_Complete(void);

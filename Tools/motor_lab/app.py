@@ -26,7 +26,7 @@ class MotorLab(tk.Tk):
         ttk.Label(panel, text="SWD capture | GB370-520 | 12 V supply | left + right").pack(anchor="w")
         controls = ttk.Frame(panel)
         controls.pack(fill="x", pady=12)
-        self.mode = tk.StringVar(value="step")
+        self.mode = tk.StringVar(value="multistep")
         self.duty = tk.StringVar(value="80")
         self.duration = tk.StringVar(value="8")
         self.cprs = [tk.StringVar(value="0"), tk.StringVar(value="0")]
@@ -36,7 +36,7 @@ class MotorLab(tk.Tk):
         for i, (title, var) in enumerate(items):
             ttk.Label(controls, text=title).grid(row=0, column=i, padx=5, sticky="w")
             if i == 0:
-                ttk.Combobox(controls, textvariable=var, values=["step", "ramp"],
+                ttk.Combobox(controls, textvariable=var, values=["step", "ramp", "multistep"],
                              state="readonly", width=12).grid(row=1, column=i, padx=5)
             else:
                 ttk.Entry(controls, textvariable=var, width=16).grid(row=1, column=i, padx=5)
@@ -115,6 +115,8 @@ class MotorLab(tk.Tk):
             raise ValueError("Duty must be between 0.1% and 80%.")
         if not math.isfinite(duration) or not 1 <= duration <= 10:
             raise ValueError("Duration must be between 1 and 10 seconds.")
+        if self.mode.get() == "multistep" and not 6 <= duration <= 8:
+            raise ValueError("Multistep total powered duration must be 6..8 seconds.")
         return self.mode.get(), round(duty*10), round(duration*1000), cprs
 
     def detect(self):

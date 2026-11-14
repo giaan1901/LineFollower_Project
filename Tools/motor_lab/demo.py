@@ -12,7 +12,10 @@ def generate(path, mode="step", taus=(0.18, 0.32), gains=(2400, -1900)):
     for time_ms in range(10, 14001, 10):
         interval_start = time_ms-10
         elapsed = interval_start-1000
-        if 0 <= elapsed < 10000:
+        if mode == "multistep":
+            stage = (interval_start - 2000) // 2000
+            duty = (400, 800, 300, 600)[stage] if 0 <= stage < 4 else 0
+        elif 0 <= elapsed < 10000:
             duty = 800 if mode == "step" else int(800*elapsed/10000)
         else:
             duty = 0

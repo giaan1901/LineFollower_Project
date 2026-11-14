@@ -1,0 +1,58 @@
+
+left motor: PWM fraction -> counts/s
+  <a href="matlab:helpPopup idtf" style="font-weight:bold">idtf</a> with properties:
+
+        Numerator: -2.4304e+04
+      Denominator: [1 5.1061]
+         Variable: 's'
+          IODelay: 0
+        Structure: [1×1 pmodel.tf]
+    NoiseVariance: 543.0084
+       InputDelay: 0
+      OutputDelay: 0
+               Ts: 0
+         TimeUnit: 'seconds'
+        InputName: {'PWM fraction'}
+        InputUnit: {''}
+       InputGroup: [1×1 struct]
+       OutputName: {'left encoder speed'}
+       OutputUnit: {'counts/s'}
+      OutputGroup: [1×1 struct]
+            Notes: [0×1 string]
+         UserData: []
+             Name: ''
+     SamplingGrid: [1×1 struct]
+           Report: [1×1 idresults.tfest]
+
+G(s) = -4759.8351 / (0.19584344*s + 1)
+DC gain: -4759.8351 counts/s per PWM fraction; tau: 0.19584344 s
+
+right motor: PWM fraction -> counts/s
+  <a href="matlab:helpPopup idtf" style="font-weight:bold">idtf</a> with properties:
+
+        Numerator: 2.8418e+04
+      Denominator: [1 6.0599]
+         Variable: 's'
+          IODelay: 0
+        Structure: [1×1 pmodel.tf]
+    NoiseVariance: 487.8972
+       InputDelay: 0
+      OutputDelay: 0
+               Ts: 0
+         TimeUnit: 'seconds'
+        InputName: {'PWM fraction'}
+        InputUnit: {''}
+       InputGroup: [1×1 struct]
+       OutputName: {'right encoder speed'}
+       OutputUnit: {'counts/s'}
+      OutputGroup: [1×1 struct]
+            Notes: [0×1 string]
+         UserData: []
+             Name: ''
+     SamplingGrid: [1×1 struct]
+           Report: [1×1 idresults.tfest]
+
+G(s) = 4689.432 / (0.16501824*s + 1)
+DC gain: 4689.432 counts/s per PWM fraction; tau: 0.16501824 s
+
+Saved plots, models and transfer functions to D:\HCMUT_EDU\Semester_7\LineFollower_Project\LineFollower_Project\motor_captures\20261114_143956_411682

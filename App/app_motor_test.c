@@ -10,7 +10,7 @@ _Static_assert(APP_RAMP_DURATION_MS > 0, "Ramp duration must be positive");
 _Static_assert(APP_STEP_SAMPLE_MS > 0, "Sample interval must be positive");
 
 volatile App_MotorTestConfig app_motor_test_config = {
-  1, 0, APP_STEP_DUTY_PERMILLE, APP_STEP_HOLD_MS
+  1, 2, APP_STEP_DUTY_PERMILLE, APP_STEP_HOLD_MS
 };
 volatile App_MotorTestStatus app_motor_test_status;
 
@@ -22,6 +22,7 @@ __attribute__((noinline)) void App_MotorTest_Complete(void)
 volatile App_MotorStepSample app_motor_step_log[APP_STEP_LOG_CAPACITY];
 static uint32_t started_ms, state_started_ms, sampled_ms;
 static uint16_t previous_count[2];
+static const int16_t multistep_duty[] = {400, 800, 300, 600};
 static const uint32_t counts_per_rev[2] = {
   APP_LEFT_COUNTS_PER_REV, APP_RIGHT_COUNTS_PER_REV
 };
@@ -63,7 +64,11 @@ void App_MotorTest_Update(uint32_t now_ms)
   if (app_motor_test_config.duty_permille > 800U ||
       app_motor_test_config.duration_ms < 1000U ||
       app_motor_test_config.duration_ms > 10000U ||
-      app_motor_test_config.mode > 1U)
+      app_motor_test_config.mode > 2U ||
+      (app_motor_test_config.mode == 2U &&
+       (app_motor_test_config.duration_ms < 6000U ||
+        app_motor_test_config.duration_ms > 8000U ||
+        app_motor_test_config.duration_ms % 4U != 0U)))
   {
     SetMotors(0);
     app_motor_test_status.state = APP_TEST_DONE;
@@ -113,9 +118,11 @@ void App_MotorTest_Update(uint32_t now_ms)
   switch (app_motor_test_status.state)
   {
     case APP_TEST_WAIT:
-      if (elapsed >= APP_STEP_BASELINE_MS)
+      if (elapsed >= (app_motor_test_config.mode == 2U ?
+                     APP_MULTISTEP_BASELINE_MS : APP_STEP_BASELINE_MS))
       {
-        SetMotors(app_motor_test_config.mode == 0U ?
+        SetMotors(app_motor_test_config.mode == 2U ? multistep_duty[0] :
+                  app_motor_test_config.mode == 0U ?
                   (int16_t)app_motor_test_config.duty_permille : 0);
         app_motor_test_status.step_started_ms = now_ms - started_ms;
         app_motor_test_status.state = APP_TEST_FORWARD;
@@ -123,6 +130,20 @@ void App_MotorTest_Update(uint32_t now_ms)
       }
       break;
     case APP_TEST_FORWARD:
+      if (app_motor_test_config.mode == 2U)
+      {
+        if (elapsed >= app_motor_test_config.duration_ms)
+        {
+          SetMotors(0);
+          app_motor_test_status.step_stopped_ms = now_ms - started_ms;
+          app_motor_test_status.state = APP_TEST_STOP;
+          state_started_ms = now_ms;
+        }
+        else
+          SetMotors(multistep_duty[elapsed /
+                    (app_motor_test_config.duration_ms / 4U)]);
+        break;
+      }
       if (elapsed >= app_motor_test_config.duration_ms)
       {
         if (app_motor_test_config.mode == 0U)
@@ -154,7 +175,8 @@ void App_MotorTest_Update(uint32_t now_ms)
       state_started_ms = now_ms;
       break;
     case APP_TEST_STOP:
-      if (elapsed >= APP_STEP_STOP_MS)
+      if (elapsed >= (app_motor_test_config.mode == 2U ?
+                     APP_MULTISTEP_STOP_MS : APP_STEP_STOP_MS))
       {
         SetMotors(0);
         app_motor_test_status.state = APP_TEST_DONE;

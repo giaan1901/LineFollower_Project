@@ -85,7 +85,8 @@ def fit(rows, motor, cpr=0):
         warnings.append("Time constant is near a fit bound; model may be unreliable.")
     if total and error / total > 0.1:
         warnings.append("Poor first-order fit: inspect friction, delay, load and noise.")
-    if len({r[2+motor] for r in used[first:]}) > 1:
+    levels = [r[2+motor] for r in used[first:]]
+    if len(set(levels)) > 1 and all(b >= a for a, b in zip(levels, levels[1:])):
         warnings.append("Ramp excitation: gain/tau may be weakly identifiable. Validate with a step.")
     if gain < 0:
         warnings.append("Negative gain: check encoder polarity against your forward convention.")
