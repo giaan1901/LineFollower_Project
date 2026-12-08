@@ -69,6 +69,8 @@ def capture(folder, mode, duty, duration, log):
         "set pagination off", "set confirm off", "set remotetimeout 10",
         f"file {quote(elf)}", f"target extended-remote 127.0.0.1:{port}",
         "monitor reset", "load", "compare-sections", "monitor reset",
+        "tbreak main", "continue",
+        "set variable app_motor_test_boot = 1",
         "tbreak App_MotorTest_Update", "continue",
         "set variable app_motor_test_config.armed = 0",
         f"set variable app_motor_test_config.mode = {dict(step=0, ramp=1, multistep=2)[mode]}",

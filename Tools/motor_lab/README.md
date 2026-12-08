@@ -2,7 +2,7 @@
 
 ## Multi-step experiment (default)
 
-Firmware now defaults to a single 0/40/80/30/60/0 percent sequence on reset.
+Motor Lab's command-line tool defaults to a single 0/40/80/30/60/0 percent sequence.
 The initial and final zero stages last 2 seconds each. Each powered stage
 lasts 2 seconds by default; encoders are sampled every 10 ms (1200 samples).
 Build Debug after updating firmware, then capture with:
@@ -12,29 +12,26 @@ Build Debug after updating firmware, then capture with:
 Use `--stage-ms 1500` for 1.5 seconds per powered level. Multistep levels are
 fixed; `--duty-percent` applies only to step/ramp. GUI also offers multistep;
 its Duration is the total powered duration (6..8 seconds, divided by four),
-and Duty is ignored in that mode. Reset repeats the sequence.
-Run `plot_motor_response.m` in MATLAB for the newest CSV and model fit.
-The fit uses all four powered levels and excludes the final stopped stage.
+and Duty is ignored in that mode. Run the command again to repeat the sequence.
 Single step remains available with `--mode step`.
 
 Older step-only instructions below require `--mode step` explicitly.
 
-## Export encoders for MATLAB
+## Export encoder data
 
 To change the rectangular PWM input pulse, for example to 50% for 1 second:
 
-    python Tools/motor_lab/autorun.py --duty-percent 50 --duration-ms 1000
+    python Tools/motor_lab/autorun.py --mode step --duty-percent 50 --duration-ms 1000
 
 Both motors receive the same pulse after a 1 second stopped baseline, then
 remain stopped for 3 seconds while encoder deceleration is recorded. Duty is
 adjustable from 0.1 to 80 percent; pulse width from 1000 to 10000 ms.
 No firmware rebuild is needed to change these run-time settings.
-Run `plot_motor_response.m` in MATLAB to plot the newest successful CSV.
 
 Connect and power the board and ST-LINK, close other debug sessions, and
 secure the wheels before running:
 
-    python Tools/motor_lab/autorun.py
+    python Tools/motor_lab/autorun.py --mode step
 
 This flashes the existing Debug ELF and runs BOTH motors: 1 second stopped,
 8 seconds at 80% PWM, then 3 seconds stopped. Build Debug in CubeIDE first
@@ -52,18 +49,8 @@ unless actual quadrature counts per output-shaft revolution are supplied:
 
 1320 is an example only; use your measured/specification value.
 Without CPR, identify PWM fraction to counts/s directly.
-
-In MATLAB, with System Identification Toolbox:
-
-    addpath('Tools/motor_lab')
-    models = identify_motor_csv; % Choose the measured response.csv
-
-The script fits one continuous-time pole for each motor, displays measured
-versus modeled response, and saves `matlab_models.mat` beside the CSV. It
-removes baseline speed and excludes braking data. It requires uniform sampling
-and rejects timing gaps rather than silently treating them as fixed-rate data.
-Encoder speed is averaged over each measurement interval; a rise near the
-10 ms sample period cannot resolve a reliable fast time constant.
+With the `guigiaan.pdf` pinout applied, new captures label TIM1 as left and
+TIM4 as right. Captures made with the previous firmware use the opposite labels.
 
 To export an existing raw capture without moving motors:
 
@@ -84,7 +71,8 @@ MOTOR_LAB_PROGRAMMER to the respective executable paths.
 Build the project Debug configuration after firmware edits. The app flashes
 Debug/LineFollower_Project.elf on each run, then configures the input through
 debug symbols, runs both motors, stops, downloads RAM, and fits each motor.
-Firmware runs the 80% step test once after reset. The app configures the selected test before acquisition.
+The app selects motor-test mode at the `main` breakpoint and configures the
+selected test before acquisition. An ordinary reset starts the line follower.
 
 ## Wiring and use
 
@@ -93,7 +81,7 @@ Firmware runs the 80% step test once after reset. The app configures the selecte
   pinouts differ; do not connect 5 V to a 3.3 V target supply.
 - Power the MCU/driver logic appropriately and the motors from a suitable 12 V
   supply with common ground. ST-LINK cannot power the motors.
-- Disconnect MCU USB data: PA11 is used as right motor IN1.
+- Use SWD for debugging with the motor driver connected. PA11 shares USB D− with left motor IN1.
 - Close CubeIDE debugging / other programmer sessions.
 - Click Detect ST-LINK; then Flash + run both motors when the load is secured.
 - Default: 0 to 80% step for 8 seconds, with 1 second baseline and 3 seconds
@@ -136,9 +124,4 @@ Tool interface: [ST GDB server manual](https://www.st.com/resource/en/user_manua
 The automated tests identify synthetic step/ramp captures with quantized,
 opposite-sign encoders and validate malformed logs. Actual probe flashing,
 motor behavior and measured model quality require the connected board.
-
-
-
-## Restored automatic 80% step test
-Firmware now runs once after reset: 1 s stopped, 8 s at 80%, 3 s stopped. Motor Lab defaults match this sequence. Run python Tools/motor_lab/autorun.py to flash, run, download and fit both motors automatically without a GUI or manual GDB export. Reset starts the motors again. 
 

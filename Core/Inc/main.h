@@ -59,24 +59,40 @@ void Error_Handler(void);
 /* Private defines -----------------------------------------------------------*/
 
 /* USER CODE BEGIN Private defines */
-#define MOTOR1_PWM_Pin GPIO_PIN_3
-#define MOTOR1_PWM_GPIO_Port GPIOB
-#define MOTOR2_PWM_Pin GPIO_PIN_15
-#define MOTOR2_PWM_GPIO_Port GPIOA
-#define MOTOR1_ENCODER_A_Pin GPIO_PIN_6
-#define MOTOR1_ENCODER_B_Pin GPIO_PIN_7
-#define MOTOR1_ENCODER_GPIO_Port GPIOB
-#define MOTOR2_ENCODER_A_Pin GPIO_PIN_8
-#define MOTOR2_ENCODER_B_Pin GPIO_PIN_9
-#define MOTOR2_ENCODER_GPIO_Port GPIOA
-#define MOTOR1_IN1_Pin GPIO_PIN_4
-#define MOTOR1_IN1_GPIO_Port GPIOB
-#define MOTOR1_IN2_Pin GPIO_PIN_5
-#define MOTOR1_IN2_GPIO_Port GPIOB
-#define MOTOR2_IN3_Pin GPIO_PIN_11
-#define MOTOR2_IN3_GPIO_Port GPIOA
-#define MOTOR2_IN4_Pin GPIO_PIN_10
-#define MOTOR2_IN4_GPIO_Port GPIOA
+/* MCUA schematic. M1 is left and M2 is right. */
+#define LPWM_Pin GPIO_PIN_15
+#define LPWM_GPIO_Port GPIOA
+#define RPWM_Pin GPIO_PIN_3
+#define RPWM_GPIO_Port GPIOB
+#define LIN1_Pin GPIO_PIN_11
+#define LIN2_Pin GPIO_PIN_10
+#define LEFT_DIR_GPIO_Port GPIOA
+#define RIN1_Pin GPIO_PIN_4
+#define RIN2_Pin GPIO_PIN_5
+#define RIGHT_DIR_GPIO_Port GPIOB
+
+#define LEA_Pin GPIO_PIN_8
+#define LEB_Pin GPIO_PIN_9
+#define LEFT_ENCODER_GPIO_Port GPIOA
+#define REA_Pin GPIO_PIN_6
+#define REB_Pin GPIO_PIN_7
+#define RIGHT_ENCODER_GPIO_Port GPIOB
+
+/* SS1..SS7 are PA1..PA7, sampled in order on ADC1_IN1..IN7. */
+#define SS1_Pin GPIO_PIN_1
+#define SS2_Pin GPIO_PIN_2
+#define SS3_Pin GPIO_PIN_3
+#define SS4_Pin GPIO_PIN_4
+#define SS5_Pin GPIO_PIN_5
+#define SS6_Pin GPIO_PIN_6
+#define SS7_Pin GPIO_PIN_7
+#define LINE_SENSOR_GPIO_Port GPIOA
+#define LINE_SENSOR_FIRST_CHANNEL 1U
+
+/* HX711 connections labeled DT and SCK on the schematic. */
+#define HX711_DOUT_PIN GPIO_PIN_1
+#define HX711_SCK_PIN GPIO_PIN_0
+#define HX711_GPIO_Port GPIOB
 
 /* 16 MHz HSI, APB1 divider 1: 16 MHz / (3199 + 1) = 5 kHz. */
 #define MOTOR_PWM_PERIOD 3199U

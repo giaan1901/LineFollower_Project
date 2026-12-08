@@ -24,7 +24,7 @@ static uint32_t started_ms, state_started_ms, sampled_ms;
 static uint16_t previous_count[2];
 static const int16_t multistep_duty[] = {400, 800, 300, 600};
 static const uint32_t counts_per_rev[2] = {
-  APP_LEFT_COUNTS_PER_REV, APP_RIGHT_COUNTS_PER_REV
+  BSP_MOTOR_LEFT_COUNTS_PER_WHEEL_REV, BSP_MOTOR_RIGHT_COUNTS_PER_WHEEL_REV
 };
 
 static void SetMotors(int16_t duty)
@@ -99,8 +99,7 @@ void App_MotorTest_Update(uint32_t now_ms)
   for (unsigned i = 0; i < 2; ++i)
   {
     uint16_t count = BSP_Motor_ReadEncoder((BSP_MotorId)i);
-    uint16_t diff = (uint16_t)(count - previous_count[i]);
-    int32_t delta = diff <= 32767U ? (int32_t)diff : (int32_t)diff - 65536;
+    int32_t delta = BSP_Motor_EncoderDelta(count, previous_count[i]);
     sample->encoder_delta[i] = delta;
     sample->encoder_count[i] = count;
     app_motor_test_status.encoder_count[i] = count;

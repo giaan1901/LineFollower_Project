@@ -12,10 +12,6 @@
 #define APP_MULTISTEP_BASELINE_MS 2000U
 #define APP_MULTISTEP_STOP_MS 2000U
 #define APP_STEP_LOG_CAPACITY 1500U
-/* Set actual x4 counts per OUTPUT shaft revolution. Zero means unknown. */
-#define APP_LEFT_COUNTS_PER_REV 0U
-#define APP_RIGHT_COUNTS_PER_REV 0U
-
 /* Written by Motor Lab while stopped at the first Update call. */
 typedef struct {
   uint32_t armed;

@@ -2,6 +2,7 @@
 /Debug/
 /Release/
 /build/
+/motor_captures/
 **/*.o
 **/*.d
 **/*.su

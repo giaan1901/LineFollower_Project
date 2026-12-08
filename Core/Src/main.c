@@ -1,25 +1,40 @@
 
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
+#include "app_line_follower.h"
 #include "app_motor_test.h"
 #include "bsp_motor.h"
 
+/* Set to 500 to run the 50% open-loop motor test at boot. */
+#define APP_BOOT_MOTOR_TEST_DUTY_PERMILLE 0U
+
 void SystemClock_Config(void);
+
+/* Motor Lab sets this through GDB at main(), after startup clears BSS. */
+volatile uint32_t app_motor_test_boot;
 
 int main(void)
 {
   HAL_Init();
   SystemClock_Config();
   BSP_Motor_Init();
-  App_MotorTest_Init(HAL_GetTick());
-  while (1)
+  if (app_motor_test_boot == 0U && APP_BOOT_MOTOR_TEST_DUTY_PERMILLE != 0U)
   {
-    App_MotorTest_Update(HAL_GetTick());
-    /* USER CODE END WHILE */
-
-    /* USER CODE BEGIN 3 */
+    app_motor_test_config.mode = 0U;
+    app_motor_test_config.duty_permille = APP_BOOT_MOTOR_TEST_DUTY_PERMILLE;
+    app_motor_test_boot = 1U;
   }
-  /* USER CODE END 3 */
+
+  if (app_motor_test_boot != 0U)
+  {
+    App_MotorTest_Init(HAL_GetTick());
+    while (1)
+      App_MotorTest_Update(HAL_GetTick());
+  }
+
+  App_LineFollower_Init(HAL_GetTick());
+  while (1)
+    App_LineFollower_Update(HAL_GetTick());
 }
 
 void SystemClock_Config(void)

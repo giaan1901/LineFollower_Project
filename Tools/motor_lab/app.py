@@ -133,7 +133,7 @@ class MotorLab(tk.Tk):
                 f"This flashes the project firmware and runs BOTH motors at up to {duty/10:g}% "
                 f"using a {mode} input for {duration/1000:g} seconds.\n\n"
                 "Lift the wheels or secure the intended load. Connect the 12 V motor supply. "
-                "Close other debug sessions. Disconnect USB data from the MCU board (PA11 is RIN1).\n\n"
+                "Close other debug sessions. Disconnect USB data from the MCU board (PA11 is LIN1).\n\n"
                 "Start the test now?"):
             return
         folder = ROOT / "motor_captures" / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
