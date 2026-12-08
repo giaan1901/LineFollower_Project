@@ -18,6 +18,16 @@ int main(void)
   HAL_Init();
   SystemClock_Config();
   BSP_Motor_Init();
+#ifdef APP_BOOT_MULTISTEP
+  if (app_motor_test_boot == 0U)
+  {
+    app_motor_test_config.armed = 1U;
+    app_motor_test_config.mode = 2U;
+    app_motor_test_config.duty_permille = APP_STEP_DUTY_PERMILLE;
+    app_motor_test_config.duration_ms = APP_STEP_HOLD_MS;
+    app_motor_test_boot = 1U;
+  }
+#endif
   if (app_motor_test_boot == 0U && APP_BOOT_MOTOR_TEST_DUTY_PERMILLE != 0U)
   {
     app_motor_test_config.mode = 0U;
@@ -31,6 +41,31 @@ int main(void)
     while (1)
       App_MotorTest_Update(HAL_GetTick());
   }
+
+#ifdef APP_BOOT_FULL_PWM
+  __HAL_RCC_GPIOC_CLK_ENABLE();
+  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_RESET);
+  {
+    GPIO_InitTypeDef led = {
+      .Pin = GPIO_PIN_13,
+      .Mode = GPIO_MODE_OUTPUT_PP,
+      .Pull = GPIO_NOPULL,
+      .Speed = GPIO_SPEED_FREQ_LOW,
+    };
+    HAL_GPIO_Init(GPIOC, &led);
+  }
+  BSP_Motor_SetDuty(BSP_MOTOR_LEFT, 1000);
+  BSP_Motor_SetDuty(BSP_MOTOR_RIGHT, 1000);
+  while (1)
+  {
+  }
+#endif
+
+#ifdef APP_BOOT_INNER_SYNC
+  App_InnerSync_Init(HAL_GetTick());
+  while (1)
+    App_InnerSync_Update(HAL_GetTick());
+#endif
 
   App_LineFollower_Init(HAL_GetTick());
   while (1)

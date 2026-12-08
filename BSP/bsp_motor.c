@@ -11,8 +11,8 @@ static const struct {
   uint32_t forward_pin;
   uint32_t reverse_pin;
 } outputs[2] = {
-  [BSP_MOTOR_LEFT] = {TIM_CHANNEL_1, LEFT_DIR_GPIO_Port, LIN1_Pin, LIN2_Pin},
-  [BSP_MOTOR_RIGHT] = {TIM_CHANNEL_2, RIGHT_DIR_GPIO_Port, RIN1_Pin, RIN2_Pin},
+  [BSP_MOTOR_LEFT] = {TIM_CHANNEL_1, LEFT_DIR_GPIO_Port, LIN2_Pin, LIN1_Pin},
+  [BSP_MOTOR_RIGHT] = {TIM_CHANNEL_2, RIGHT_DIR_GPIO_Port, RIN2_Pin, RIN1_Pin},
 };
 
 static void InitEncoder(TIM_HandleTypeDef *timer, TIM_TypeDef *instance)
@@ -28,7 +28,7 @@ static void InitEncoder(TIM_HandleTypeDef *timer, TIM_TypeDef *instance)
   config.IC1Polarity = config.IC2Polarity = TIM_ICPOLARITY_RISING;
   config.IC1Selection = config.IC2Selection = TIM_ICSELECTION_DIRECTTI;
   config.IC1Prescaler = config.IC2Prescaler = TIM_ICPSC_DIV1;
-  config.IC1Filter = config.IC2Filter = 3;
+  config.IC1Filter = config.IC2Filter = 8;
   if (HAL_TIM_Encoder_Init(timer, &config) != HAL_OK ||
       HAL_TIM_Encoder_Start(timer, TIM_CHANNEL_ALL) != HAL_OK)
     Error_Handler();
@@ -48,7 +48,7 @@ void BSP_Motor_Init(void)
   pwm.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
   pwm.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
   config.OCMode = TIM_OCMODE_PWM1;
-  config.OCPolarity = TIM_OCPOLARITY_LOW;
+  config.OCPolarity = TIM_OCPOLARITY_HIGH;
   config.OCFastMode = TIM_OCFAST_DISABLE;
   config.Pulse = 0;
   if (HAL_TIM_PWM_Init(&pwm) != HAL_OK ||
@@ -63,7 +63,9 @@ void BSP_Motor_Init(void)
       HAL_TIM_PWM_Start(&pwm, TIM_CHANNEL_2) != HAL_OK)
     Error_Handler();
 
-  /* At 0% duty the active-low PWM releases both open-drain enable pins. */
+  /* Open-drain active-high PWM for XY-160D ENA/ENB:
+   *  - Inactive (LOW) pulls pin to 0 V (motor OFF).
+   *  - Active (HIGH) releases pin to floating so XY-160D pulls it up to 5 V (motor ON). */
   gpio.Mode = GPIO_MODE_AF_OD;
   gpio.Pull = GPIO_NOPULL;
   gpio.Speed = GPIO_SPEED_FREQ_HIGH;
@@ -73,9 +75,10 @@ void BSP_Motor_Init(void)
   gpio.Pin = RPWM_Pin;
   HAL_GPIO_Init(RPWM_GPIO_Port, &gpio);
 
-  /* Set the output latches before entering open-drain mode. */
-  HAL_GPIO_WritePin(LEFT_DIR_GPIO_Port, LIN1_Pin | LIN2_Pin, GPIO_PIN_SET);
-  HAL_GPIO_WritePin(RIGHT_DIR_GPIO_Port, RIN1_Pin | RIN2_Pin, GPIO_PIN_SET);
+  /* Set direction latches LOW (0 V) before entering open-drain output mode.
+   * Active direction pin is released (floating -> 5 V); inactive pin is pulled LOW (0 V). */
+  HAL_GPIO_WritePin(LEFT_DIR_GPIO_Port, LIN1_Pin | LIN2_Pin, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(RIGHT_DIR_GPIO_Port, RIN1_Pin | RIN2_Pin, GPIO_PIN_RESET);
   gpio.Mode = GPIO_MODE_OUTPUT_OD;
   gpio.Speed = GPIO_SPEED_FREQ_LOW;
   gpio.Pin = LIN1_Pin | LIN2_Pin;
@@ -83,8 +86,8 @@ void BSP_Motor_Init(void)
   gpio.Pin = RIN1_Pin | RIN2_Pin;
   HAL_GPIO_Init(RIGHT_DIR_GPIO_Port, &gpio);
 
-  InitEncoder(&encoder[BSP_MOTOR_LEFT], TIM1);
-  InitEncoder(&encoder[BSP_MOTOR_RIGHT], TIM4);
+  InitEncoder(&encoder[BSP_MOTOR_LEFT], TIM4);
+  InitEncoder(&encoder[BSP_MOTOR_RIGHT], TIM1);
   ready = 1;
   BSP_Motor_StopAll();
 }
@@ -101,14 +104,14 @@ void BSP_Motor_SetDuty(BSP_MotorId motor, int16_t duty)
   uint32_t reverse_pin = outputs[motor].reverse_pin;
   uint32_t direction_pins = forward_pin | reverse_pin;
   uint32_t active_pin = duty > 0 ? forward_pin : duty < 0 ? reverse_pin : 0U;
-  uint32_t released_pins = direction_pins & ~active_pin;
+  uint32_t inactive_pins = direction_pins & ~active_pin;
 
-  if ((port->ODR & direction_pins) != released_pins)
+  if ((port->ODR & direction_pins) != active_pin)
   {
-    /* Release enable before changing direction. Switch both direction
-     * latches together so only the selected input can be pulled low. */
+    /* Disable PWM before changing direction. Drive the selected direction
+     * pin HIGH and the opposite pin LOW together (push-pull active-high). */
     __HAL_TIM_SET_COMPARE(&pwm, channel, 0);
-    port->BSRR = released_pins | (active_pin << 16U);
+    port->BSRR = active_pin | (inactive_pins << 16U);
   }
   __HAL_TIM_SET_COMPARE(&pwm, channel,
                        magnitude * (MOTOR_PWM_PERIOD + 1U) / 1000U);
@@ -136,17 +139,17 @@ void HAL_TIM_Encoder_MspInit(TIM_HandleTypeDef *timer)
   {
     __HAL_RCC_GPIOA_CLK_ENABLE();
     __HAL_RCC_TIM1_CLK_ENABLE();
-    gpio.Pin = LEA_Pin | LEB_Pin;
+    gpio.Pin = REA_Pin | REB_Pin;
     gpio.Alternate = GPIO_AF1_TIM1;
-    HAL_GPIO_Init(LEFT_ENCODER_GPIO_Port, &gpio);
+    HAL_GPIO_Init(RIGHT_ENCODER_GPIO_Port, &gpio);
   }
   else if (timer->Instance == TIM4)
   {
     __HAL_RCC_GPIOB_CLK_ENABLE();
     __HAL_RCC_TIM4_CLK_ENABLE();
-    gpio.Pin = REA_Pin | REB_Pin;
+    gpio.Pin = LEA_Pin | LEB_Pin;
     gpio.Alternate = GPIO_AF2_TIM4;
-    HAL_GPIO_Init(RIGHT_ENCODER_GPIO_Port, &gpio);
+    HAL_GPIO_Init(LEFT_ENCODER_GPIO_Port, &gpio);
   }
 }
 

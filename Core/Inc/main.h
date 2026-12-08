@@ -71,12 +71,13 @@ void Error_Handler(void);
 #define RIN2_Pin GPIO_PIN_5
 #define RIGHT_DIR_GPIO_Port GPIOB
 
-#define LEA_Pin GPIO_PIN_8
-#define LEB_Pin GPIO_PIN_9
-#define LEFT_ENCODER_GPIO_Port GPIOA
-#define REA_Pin GPIO_PIN_6
-#define REB_Pin GPIO_PIN_7
-#define RIGHT_ENCODER_GPIO_Port GPIOB
+/* Left encoder on PB6/PB7 (TIM4), right encoder on PA8/PA9 (TIM1). */
+#define LEA_Pin GPIO_PIN_6
+#define LEB_Pin GPIO_PIN_7
+#define LEFT_ENCODER_GPIO_Port GPIOB
+#define REA_Pin GPIO_PIN_8
+#define REB_Pin GPIO_PIN_9
+#define RIGHT_ENCODER_GPIO_Port GPIOA
 
 /* SS1..SS7 are PA1..PA7, sampled in order on ADC1_IN1..IN7. */
 #define SS1_Pin GPIO_PIN_1

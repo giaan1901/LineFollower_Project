@@ -59,4 +59,9 @@ extern volatile App_WheelPidTestStatus app_wheel_pid_test_status;
 void App_LineFollower_Init(uint32_t now_ms);
 void App_LineFollower_Update(uint32_t now_ms);
 
+/* Standalone inner-loop synchronized speed commissioning test (2s wait, 5s run
+ * at 9.23 rad/s = 0.30 m/s, 1s stop). Logs 10 ms samples to app_motor_step_log. */
+void App_InnerSync_Init(uint32_t now_ms);
+void App_InnerSync_Update(uint32_t now_ms);
+
 #endif

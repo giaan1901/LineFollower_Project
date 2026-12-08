@@ -21,12 +21,23 @@ def discover(name):
     found = shutil.which(name)
     if found:
         return Path(found)
-    for root in (Path("C:/ST"), Path("C:/Program Files/STMicroelectronics")):
+    roots = [
+        Path("C:/ST"),
+        Path("C:/Program Files/STMicroelectronics"),
+        Path("E:/STMicroelectronics"),
+        Path("D:/STMicroelectronics"),
+        Path("E:/ST"),
+        Path("D:/ST"),
+    ]
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if local_app_data:
+        roots.append(Path(local_app_data) / "stm32cube" / "bundles")
+    for root in roots:
         if root.exists():
             matches = sorted(root.rglob(name), reverse=True)
             if matches:
                 return matches[0]
-    raise FileNotFoundError(f"{name} not found. Install STM32CubeIDE/CubeProgrammer.")
+    raise FileNotFoundError(f"{name} not found. Install STM32CubeCLT, STM32CubeIDE, or VS Code STM32 bundles.")
 
 
 def run(command, timeout=20, cwd=None):
