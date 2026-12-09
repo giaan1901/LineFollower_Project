@@ -866,10 +866,9 @@ void App_LineFollower_Update(uint32_t now_ms)
   /* State 0: Startup wait (1.0 s) + 3 consecutive valid line frames. */
   if (mission_state == APP_MISSION_START_WAIT)
   {
-    StopTracking();
     if ((now_ms - mission_state_started_ms) < START_WAIT_MS || !frame.valid)
     {
-      valid_samples = 0U;
+      StopTracking();
       return;
     }
     ++valid_samples;
