@@ -3,13 +3,39 @@
 
 #include "bsp_line_sensor.h"
 
-/* Debugger status. Wheel index 0 is left and 1 is right. */
+typedef enum {
+  APP_MISSION_START_WAIT = 0,
+  APP_MISSION_TO_LOADING,
+  APP_MISSION_WAIT_LOAD,
+  APP_MISSION_LEAVE_LOADING,
+  APP_MISSION_TO_BRANCH,
+  APP_MISSION_FINISHED,
+  APP_MISSION_LINE_LOST
+} App_MissionState;
+
+typedef enum {
+  APP_BRANCH_NONE = 0,
+  APP_BRANCH_LEFT = 1,  /* 1 kg -> Left (upper) Y-branch */
+  APP_BRANCH_RIGHT = 2  /* 2 kg -> Right (lower) Y-branch */
+} App_BranchChoice;
+
+/* Debugger status. Wheel index 0 is left (TIM4) and 1 is right (TIM1). */
 typedef struct {
   uint16_t sensor_adc[BSP_LINE_SENSOR_COUNT]; /* Last complete frame, SS1..SS7. */
   uint8_t adc_ok;
   uint8_t sensor_mask; /* Bit 0 is SS1. A set bit indicates line contrast. */
   uint8_t tracking;
-  float line_error; /* -1 at the left edge, +1 at the right edge. */
+  App_MissionState mission_state;
+  App_BranchChoice selected_branch;
+  uint8_t cluster_count;
+  float line_error; /* Normalized e2 / 39 mm in [-1, +1] for legacy Live Expressions. */
+  float e2_mm; /* Lateral error at sensor bar [mm], + = line on right. */
+  float e2_dot_mps; /* Filtered lateral error rate [m/s]. */
+  float e3_rad; /* Estimated heading error [rad], + = turn right needed. */
+  float omega_ref_rad_s; /* Outer Full State-Feedback yaw-rate command [rad/s]. */
+  float v_ref_mps; /* Dynamic cornering linear velocity reference [m/s]. */
+  float distance_m; /* Total encoder odometry since start [m]. */
+  float distance_since_load_m; /* Odometry since leaving loading zone [m]. */
   float target_counts_per_second[2];
   float measured_counts_per_second[2];
   int16_t duty_permille[2];
@@ -59,9 +85,15 @@ extern volatile App_WheelPidTestStatus app_wheel_pid_test_status;
 void App_LineFollower_Init(uint32_t now_ms);
 void App_LineFollower_Update(uint32_t now_ms);
 
-/* Standalone inner-loop synchronized speed commissioning test (2s wait, 5s run
- * at 9.23 rad/s = 0.30 m/s, 1s stop). Logs 10 ms samples to app_motor_step_log. */
+/* Standalone inner-loop synchronized speed commissioning test (1s wait, 0.3s
+ * polarity verify, continuous synchronized run at 9.23 rad/s = 0.30 m/s). */
 void App_InnerSync_Init(uint32_t now_ms);
 void App_InnerSync_Update(uint32_t now_ms);
+
+/* Direct continuous line-sensor interaction test (no stop/mission guards):
+ * runs straight at gentle speed when no line is seen (PC13 blinking), and
+ * steers live with Full State-Feedback whenever any black line is seen (PC13 solid ON). */
+void App_LineTest_Init(uint32_t now_ms);
+void App_LineTest_Update(uint32_t now_ms);
 
 #endif

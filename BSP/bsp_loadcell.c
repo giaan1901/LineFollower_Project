@@ -8,7 +8,8 @@ static uint32_t pulse_cycles;
 static void DelayPulse(void)
 {
   uint32_t started = DWT->CYCCNT;
-  while ((uint32_t)(DWT->CYCCNT - started) < pulse_cycles)
+  uint32_t guard = pulse_cycles * 8U + 64U;
+  while ((uint32_t)(DWT->CYCCNT - started) < pulse_cycles && --guard > 0U)
   {
   }
 }

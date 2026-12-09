@@ -67,6 +67,12 @@ int main(void)
     App_InnerSync_Update(HAL_GetTick());
 #endif
 
+#ifdef APP_BOOT_LINE_TEST
+  App_LineTest_Init(HAL_GetTick());
+  while (1)
+    App_LineTest_Update(HAL_GetTick());
+#endif
+
   App_LineFollower_Init(HAL_GetTick());
   while (1)
     App_LineFollower_Update(HAL_GetTick());

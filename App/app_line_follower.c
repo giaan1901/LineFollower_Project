@@ -3,66 +3,117 @@
 #include "bsp_loadcell.h"
 #include "bsp_motor.h"
 #include "main.h"
+#include <math.h>
 
-#define CONTROL_PERIOD_MS 10U
-#define LINE_CONTROL_PERIOD_MS 40U
+/* ============================================================================
+ * 1. HARDWARE & MECHANICAL PARAMETERS (ME4071 Spec + PDF Pages 1-5)
+ * ============================================================================ */
+#define CONTROL_PERIOD_MS 10U             /* 100 Hz outer FSF + inner speed loop */
 #define MAX_CONTROL_GAP_MS 50U
+#define START_WAIT_MS 1000U
 #define LINE_CONFIRM_SAMPLES 3U
-#define REQUESTED_CRUISE_MPS 0.300f
-#define WHEEL_DIAMETER_M 0.065f
-#define WHEEL_RADIUS_M (0.5f * WHEEL_DIAMETER_M)
+
+#define WHEEL_DIAMETER_M 0.065f           /* D = 65 mm */
+#define WHEEL_RADIUS_M (0.5f * WHEEL_DIAMETER_M) /* r = 32.5 mm */
 #define WHEEL_CIRCUMFERENCE_M (3.14159265f * WHEEL_DIAMETER_M)
+#define TRACK_WIDTH_B_M 0.192f            /* b = 192 mm between drive wheels */
+#define LOOKAHEAD_D_M 0.075f              /* d = 75 mm from wheel axle to S1..S7 */
+
 #define MOTOR_SUPPLY_VOLTS 12.0f
-#define MAX_DUTY_PERMILLE 950.0f
-#define SPEED_FILTER_TAU_S 0.015f
-#define SPEED_LOOP_LAMBDA_S 0.100f
-#define SPEED_FF_SCALE 0.85f
-#define SYNC_KP_V 0.80f
-#define SYNC_KI_V 10.0f
+#define MAX_DUTY_PERMILLE 950.0f          /* 95% @ 5 kHz -> 10 us off-time (XY-160D safe) */
+#define SS1_IS_LEFT 1                     /* Set to 0 if sensor PCB is mounted reversed */
+
+/* ============================================================================
+ * 2. INNER SPEED LOOP (PI + Feedforward + Koren Cross-Coupling Sync)
+ * ============================================================================ */
+#define SPEED_FILTER_TAU_S 0.015f         /* 15 ms LPF on encoder velocity */
+#define SPEED_LOOP_LAMBDA_S 0.100f        /* 0.10 s closed-loop target time constant */
+#define SPEED_FF_SCALE 0.85f              /* Feedforward fraction u_ff = 0.85 * w_ref / Km */
+#define SYNC_KP_V 0.80f                   /* Cross-coupling sync Kp [V*s/rad] */
+#define SYNC_KI_V 10.0f                   /* Cross-coupling sync Ki [V/rad] */
 #define SYNC_INTEGRAL_LIMIT_RAD 2.0f
 #define SYNC_VOLT_LIMIT 3.0f
-#define HEAVY_LOAD_THRESHOLD_G 1500.0f
-#define HEAVY_LOAD_GAIN_SCALE 1.25f
-#define SS1_IS_LEFT 1 /* Set to 0 if the sensor board is mounted the other way. */
+#define HEAVY_LOAD_THRESHOLD_G 1500.0f    /* >= 1.5 kg -> 2 kg class */
+#define HEAVY_LOAD_GAIN_SCALE 1.25f       /* +25% inner PI gain for 2 kg load */
+
+/* ============================================================================
+ * 3. OUTER FULL STATE-FEEDBACK CONTROLLER (PDF Pages 3-5)
+ *    w_ref = k2 * e2 + k3 * e3 + ki * integral(e2)
+ *    e3 = asin(clip((e2_dot_f + d * omega) / v, -0.85, +0.85))
+ * ============================================================================ */
+#define FSF_K2_RAD_S_PER_M 65.0f          /* Lateral gain k2 [rad/(s*m)] */
+#define FSF_K3_PER_S 3.0f                 /* Heading gain k3 [1/s] */
+#define FSF_KI_RAD_PER_M_S2 28.0f         /* Integral gain ki [rad/(s^2*m)] for R500/R800 */
+#define FSF_E2_INT_LIMIT_M_S 0.040f       /* Anti-windup clamp on integral(e2) */
+#define FSF_E2_DOT_TAU_S 0.030f           /* tau_f for e2_dot_f low-pass filter (Page 4) */
+#define FSF_MIN_V_FOR_E3_MPS 0.08f        /* Guard divide-by-zero when starting from 0 */
+#define FSF_MAX_SIN_E3 0.85f              /* asin clamp (~58 deg) */
+#define FSF_OMEGA_MAX_RAD_S 1.60f         /* Max yaw rate command [rad/s] */
+
+/* Dynamic cornering speed profile (matched to verified 0.30 m/s sync speed) */
+#define V_STRAIGHT_0KG_MPS 0.30f
+#define V_STRAIGHT_1KG_MPS 0.28f
+#define V_STRAIGHT_2KG_MPS 0.26f
+#define V_LEAVE_LOADING_MPS 0.22f
+#define V_MIN_CORNER_MPS 0.18f
+#define V_DROP_PER_OMEGA 0.14f            /* Slow down with |omega_ref| */
+#define V_DROP_PER_E2 2.0f                /* Slow down with |e2| [m] */
+
+/* ============================================================================
+ * 4. MISSION LOGIC (De bai 1: Start -> Load 1kg/2kg -> R500 -> Y-Branch -> Finish)
+ * ============================================================================ */
+#define LOAD_BAR_MIN_DIST_M 0.30f         /* Ignore cross-bar in first 300 mm from Start */
+#define LOAD_BAR_MIN_SENSORS 4U           /* 50 mm bar triggers >= 4 consecutive sensors */
+#define LOAD_BAR_MIN_WEIGHT 3.6f          /* Or sum(w_i) >= 3.6 */
+#define LOAD_BAR_CONFIRM_TICKS 2U         /* 20 ms debounce */
+
+#define LEAVE_LOADING_MIN_DIST_M 0.15f    /* Clear 26 mm bar completely before Y logic */
+#define Y_WIDEN_ENABLE_DIST_M 1.30f       /* After R500 U-turn (~1.57 m) -> entering Y */
+#define FINISH_ENABLE_DIST_M 3.40f        /* Near end of 1500 mm final straight (~4.2 m) */
+#define FINISH_LINE_END_MS 150U           /* White floor for 150 ms after 3.4 m -> Finish */
+#define LINE_LOST_GRACE_MS 250U           /* Brief hold on transient line loss */
+
+/* HX711 Loadcell weighing parameters (set ENABLE_LOADCELL to 1 after calibrating) */
+#define ENABLE_LOADCELL 0
 #define LOADCELL_STALE_MS 750U
+#define LOADCELL_MIN_DETECT_G 500.0f      /* >= 500 g means cargo has been placed */
+#define LOADCELL_STABLE_BAND_G 80.0f      /* +/- 80 g stability band (hand removed) */
+#define LOADCELL_STABLE_MS 1000U          /* Must remain stable for 1.0 s */
+#define LOADCELL_CLASS_THRESHOLD_G 1500.0f /* < 1.5 kg -> 1 kg (LEFT); >= 1.5 kg -> 2 kg (RIGHT) */
+#define UNCAIBRATED_WAIT_MS 3000U         /* Wait 3 s at loading bar if HX711 not yet calibrated */
+#define UNCAIBRATED_DEFAULT_BRANCH APP_BRANCH_LEFT
+
+/* Fill these from a no-load reading and a known 1 kg reference weight. */
+#define LOADCELL_ZERO_RAW 0
+#define LOADCELL_COUNTS_PER_GRAM 0.0f
+
+/* Commissioning test macros */
 #define WHEEL_TEST_ARM_MS 250U
 #define WHEEL_TEST_DURATION_MS 2000U
 #define WHEEL_TEST_ENCODER_CHECK_MS 500U
 #define WHEEL_TEST_MIN_ENCODER_COUNTS 8
-#define WHEEL_TEST_SPEED_CPS 5817.0f /* 9.23 rad/s = 0.300 m/s for 3960 counts/rev */
+#define WHEEL_TEST_SPEED_CPS 5817.0f      /* 9.23 rad/s = 0.300 m/s for 3960 counts/rev */
 #define WHEEL_TEST_MAX_DUTY_PERMILLE 950.0f
 #define INNER_SYNC_WAIT_MS 1000U
-#define INNER_SYNC_DETECT_MS 300U
+#define INNER_SYNC_DETECT_MS 500U
+#define INNER_SYNC_COAST_MS 300U
 #define INNER_SYNC_DETECT_DUTY_PERMILLE 450
 #define INNER_SYNC_MIN_DETECT_COUNTS 5
-#define INNER_SYNC_TARGET_RAD_S 9.23f /* v = 9.23 * 0.0325 = 0.300 m/s */
+#define INNER_SYNC_TARGET_RAD_S 9.23f     /* v = 9.23 * 0.0325 = 0.300 m/s */
 
 _Static_assert(BSP_MOTOR_LEFT_COUNTS_PER_WHEEL_REV > 0U &&
                BSP_MOTOR_RIGHT_COUNTS_PER_WHEEL_REV > 0U,
                "Wheel speed control requires positive counts per revolution");
 
-/* Fill these from a no-load reading and a known reference weight. */
-#define LOADCELL_ZERO_RAW 0
-#define LOADCELL_COUNTS_PER_GRAM 0.0f
-
+/* ============================================================================
+ * 5. TYPES & CALIBRATION TABLES
+ * ============================================================================ */
 typedef struct {
   uint16_t floor_adc;
   uint16_t line_adc;
   uint16_t release_adc;
   uint16_t detect_adc;
 } SensorCalibration;
-
-typedef struct {
-  float kp, ki, kd;
-  float derivative_tau_s;
-} PidGains;
-
-typedef struct {
-  float integral;
-  float previous_input;
-  float derivative;
-  uint8_t initialized;
-} PidState;
 
 typedef struct {
   int8_t duty_sign;
@@ -84,13 +135,17 @@ typedef struct {
   float integral_v;
 } WheelState;
 
-/* Steering PID output is in m/s. Convert the original counts/s gains. */
-#define NOMINAL_METERS_PER_COUNT (WHEEL_CIRCUMFERENCE_M / BSP_MOTOR_NOMINAL_COUNTS_PER_WHEEL_REV)
-static const PidGains line_gains = {
-  .kp = 2050.0f * NOMINAL_METERS_PER_COUNT,
-  .ki = 180.0f * NOMINAL_METERS_PER_COUNT,
-  .kd = 45.0f * NOMINAL_METERS_PER_COUNT,
-  .derivative_tau_s = 0.040f,
+typedef struct {
+  bool valid;
+  uint8_t cluster_count;
+  uint8_t max_cluster_width;
+  float total_weight;
+  float e2_m; /* Lateral error at sensor bar [m], + = line on right. */
+} LineFrame;
+
+/* Physical lateral coordinates x_i [m] of S1..S7 (PDF Pages 1 & 2, pitch 13 mm). */
+static const float sensor_x_m[BSP_LINE_SENSOR_COUNT] = {
+  -0.039f, -0.026f, -0.013f, 0.000f, +0.013f, +0.026f, +0.039f
 };
 
 /* Weighted white and black averages from Tools/calibrate_line_sensor.py.
@@ -105,43 +160,71 @@ static const SensorCalibration sensor_calibration[BSP_LINE_SENSOR_COUNT] = {
   {294U, 3479U, 1697U, 2223U}, /* SS7 */
 };
 
-/* Motor models mapped to the current wheels by encoder timer:
- * Left = TIM4 (PB6/PB7), Right = TIM1 (PA8/PA9). */
+/* Motor models mapped to verified hardware timers and measured forward signs
+ * (verified from RAM dump 0x2000017C: phase=5, enc_id={0=TIM4, 1=TIM1}, sign={-1, +1}):
+ * Left = PA15/PA11/PA10 + TIM4 (PB6/PB7), Right = PB3/PB4/PB5 + TIM1 (PA8/PA9). */
 static const WheelConfig wheel_config[2] = {
   [BSP_MOTOR_LEFT] = {
-    .duty_sign = 1, .encoder_sign = 1,
+    .duty_sign = 1, .encoder_sign = -1,
     .counts_per_wheel_rev = BSP_MOTOR_LEFT_COUNTS_PER_WHEEL_REV,
     .gain_cps_per_pwm_fraction = 7725.1911f, .time_constant_s = 0.1986906f,
   },
   [BSP_MOTOR_RIGHT] = {
-    .duty_sign = 1, .encoder_sign = -1,
+    .duty_sign = 1, .encoder_sign = 1,
     .counts_per_wheel_rev = BSP_MOTOR_RIGHT_COUNTS_PER_WHEEL_REV,
     .gain_cps_per_pwm_fraction = 7895.8957f, .time_constant_s = 0.26450894f,
   },
 };
 
+/* ============================================================================
+ * 6. MODULE STATE
+ * ============================================================================ */
 volatile App_LineFollowerStatus app_line_follower_status;
 volatile uint32_t app_wheel_pid_test_command;
 volatile App_WheelPidTestStatus app_wheel_pid_test_status;
-static PidState line_pid;
+
 static WheelState wheels[2];
 static float sync_integral_rad;
 static uint32_t sampled_ms;
-static uint32_t line_sampled_ms;
 static uint32_t wheel_test_started_ms;
 static float max_wheel_speed_mps;
-static float cruise_speed_mps;
-static float line_correction_mps;
 static uint8_t sensor_active_mask;
 static uint8_t valid_samples;
+
+/* Outer Full State-Feedback state */
+static float fsf_e2_prev_m;
+static float fsf_e2_dot_f_mps;
+static float fsf_e2_int_m_s;
+static uint8_t fsf_initialized;
+static float last_valid_e2_m;
+
+/* Mission state machine */
+static App_MissionState mission_state;
+static App_BranchChoice selected_branch;
+static uint32_t mission_state_started_ms;
+static uint32_t line_lost_ms;
+static uint8_t load_bar_ticks;
+static float distance_m;
+static float distance_at_load_m;
+static uint8_t load_stable_active;
+static uint32_t load_stable_started_ms;
+static float load_stable_ref_g;
+static float load_stable_sum_g;
+static uint32_t load_stable_count;
+
+/* Standalone inner-loop sync test state
+ * 0=wait, 1=probe M0, 2=coast, 3=probe M1, 4=coast, 5=closed-loop sync, 6=open-loop fallback */
 static uint32_t inner_sync_started_ms;
 static uint32_t inner_sync_state_started_ms;
-/* 0=wait, 1=brief polarity check (both wheels), 2=closed-loop sync */
 static uint8_t inner_sync_phase;
+static uint8_t inner_sync_enc_id[2];
 static int8_t inner_sync_enc_sign[2];
 static uint16_t inner_sync_prev_raw[2];
 static int32_t inner_sync_probe_counts[2];
 
+/* ============================================================================
+ * 7. HELPERS
+ * ============================================================================ */
 static float Clamp(float value, float minimum, float maximum)
 {
   if (value < minimum) return minimum;
@@ -149,39 +232,68 @@ static float Clamp(float value, float minimum, float maximum)
   return value;
 }
 
-static float UpdatePid(PidState *pid, const PidGains *gains, float error,
-                       float derivative_input, float dt, float minimum,
-                       float maximum)
+static void StatusLedInit(void)
 {
-  if (pid->initialized)
-  {
-    float derivative = (derivative_input - pid->previous_input) / dt;
-    float alpha = dt / (gains->derivative_tau_s + dt);
-    pid->derivative += alpha * (derivative - pid->derivative);
-  }
-  pid->previous_input = derivative_input;
-  pid->initialized = 1U;
+  __HAL_RCC_GPIOC_CLK_ENABLE();
+  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_SET); /* Active-low LED off */
+  GPIO_InitTypeDef gpio = {
+    .Pin = GPIO_PIN_13,
+    .Mode = GPIO_MODE_OUTPUT_PP,
+    .Pull = GPIO_NOPULL,
+    .Speed = GPIO_SPEED_FREQ_LOW,
+  };
+  HAL_GPIO_Init(GPIOC, &gpio);
+}
 
-  float output = gains->kp * error + gains->kd * pid->derivative + pid->integral;
-  float increment = gains->ki * error * dt;
-  /* Limit integration in the direction that would deepen saturation. */
-  float available_down = Clamp(minimum - output, -maximum, 0.0f);
-  float available_up = Clamp(maximum - output, 0.0f, maximum);
-  float integral = Clamp(pid->integral + Clamp(increment, available_down, available_up),
-                         -maximum, maximum);
-  output += integral - pid->integral;
-  pid->integral = integral;
-  return Clamp(output, minimum, maximum);
+static void StatusLedSet(bool on)
+{
+  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, on ? GPIO_PIN_RESET : GPIO_PIN_SET);
+}
+
+static void UpdateMissionLed(uint32_t now_ms)
+{
+  switch (mission_state)
+  {
+    case APP_MISSION_TO_LOADING:
+    case APP_MISSION_LEAVE_LOADING:
+    case APP_MISSION_TO_BRANCH:
+      StatusLedSet(true); /* Solid ON while actively tracking */
+      break;
+    case APP_MISSION_WAIT_LOAD:
+    {
+      uint32_t t = now_ms % 1000U;
+      StatusLedSet((t < 100U) || (t >= 200U && t < 300U)); /* Double-blink waiting for load */
+      break;
+    }
+    case APP_MISSION_FINISHED:
+      StatusLedSet(((now_ms / 500U) & 1U) != 0U); /* Slow blink when finished */
+      break;
+    default:
+      StatusLedSet(((now_ms / 100U) & 1U) != 0U); /* Fast blink waiting/lost */
+      break;
+  }
+}
+
+static void ResetOuterFsf(void)
+{
+  fsf_e2_prev_m = 0.0f;
+  fsf_e2_dot_f_mps = 0.0f;
+  fsf_e2_int_m_s = 0.0f;
+  fsf_initialized = 0U;
+  app_line_follower_status.e2_dot_mps = 0.0f;
+  app_line_follower_status.e3_rad = 0.0f;
+  app_line_follower_status.omega_ref_rad_s = 0.0f;
+  app_line_follower_status.v_ref_mps = 0.0f;
 }
 
 static void StopTracking(void)
 {
   BSP_Motor_StopAll();
-  line_pid = (PidState){0};
-  line_correction_mps = 0.0f;
+  ResetOuterFsf();
   valid_samples = 0U;
   app_line_follower_status.tracking = 0U;
   app_line_follower_status.line_error = 0.0f;
+  app_line_follower_status.e2_mm = 0.0f;
 
   sync_integral_rad = 0.0f;
   for (unsigned i = 0; i < 2U; ++i)
@@ -207,9 +319,25 @@ static void ResetEncoderSamples(void)
   app_line_follower_status.measured_vehicle_mps = 0.0f;
 }
 
+static void InitWheelControllers(void)
+{
+  for (unsigned i = 0; i < 2U; ++i)
+  {
+    const WheelConfig *config = &wheel_config[i];
+    wheels[i].meters_per_count = WHEEL_CIRCUMFERENCE_M / (float)config->counts_per_wheel_rev;
+    wheels[i].rad_per_count = (2.0f * 3.14159265f) / (float)config->counts_per_wheel_rev;
+    wheels[i].km_rad_s_per_v =
+        (config->gain_cps_per_pwm_fraction * wheels[i].rad_per_count) / MOTOR_SUPPLY_VOLTS;
+    wheels[i].ki_v = 1.0f / (wheels[i].km_rad_s_per_v * SPEED_LOOP_LAMBDA_S);
+    wheels[i].kp_v = wheels[i].ki_v * config->time_constant_s;
+    wheels[i].integral_v = 0.0f;
+  }
+}
+
 static void UpdateWheelSpeeds(float dt)
 {
   float alpha = dt / (SPEED_FILTER_TAU_S + dt);
+  float dist_step = 0.0f;
   for (unsigned i = 0; i < 2U; ++i)
   {
     WheelState *wheel = &wheels[i];
@@ -222,12 +350,18 @@ static void UpdateWheelSpeeds(float dt)
     wheel->speed += alpha * (speed - wheel->speed);
     app_line_follower_status.measured_counts_per_second[i] = wheel->speed;
     app_line_follower_status.measured_wheel_mps[i] = wheel->speed * wheel->meters_per_count;
+    dist_step += 0.5f * (float)wheel->delta * wheel->meters_per_count;
   }
+  if (dist_step > 0.0f) distance_m += dist_step;
+  app_line_follower_status.distance_m = distance_m;
+  app_line_follower_status.distance_since_load_m =
+      (distance_m > distance_at_load_m) ? (distance_m - distance_at_load_m) : 0.0f;
   app_line_follower_status.measured_vehicle_mps =
       0.5f * (app_line_follower_status.measured_wheel_mps[BSP_MOTOR_LEFT] +
               app_line_follower_status.measured_wheel_mps[BSP_MOTOR_RIGHT]);
 }
 
+#if ENABLE_LOADCELL
 static void UpdateLoadCell(uint32_t now_ms)
 {
   int32_t raw;
@@ -248,14 +382,20 @@ static void UpdateLoadCell(uint32_t now_ms)
     app_line_follower_status.loadcell_ok = 0U;
   }
 }
+#endif
 
-static bool EstimateLinePosition(const uint16_t adc[BSP_LINE_SENSOR_COUNT],
-                                 float *error)
+/* ============================================================================
+ * 8. SENSOR NORMALIZATION, CLUSTER SPLITTING & e2 COMPUTATION (PDF Pages 1-3)
+ * ============================================================================ */
+static LineFrame ProcessLineSensors(const uint16_t adc[BSP_LINE_SENSOR_COUNT],
+                                    App_BranchChoice branch,
+                                    bool allow_widen_bias)
 {
-  const int center = (int)(BSP_LINE_SENSOR_COUNT / 2U);
-  float weighted_sum = 0.0f;
-  float total_weight = 0.0f;
-  uint8_t active = 0U;
+  LineFrame frame = {0};
+  float w_ord[BSP_LINE_SENSOR_COUNT];
+  uint8_t active_raw = 0U;
+  uint8_t active_ord = 0U;
+
   for (unsigned i = 0; i < BSP_LINE_SENSOR_COUNT; ++i)
   {
     const SensorCalibration *cal = &sensor_calibration[i];
@@ -263,53 +403,128 @@ static bool EstimateLinePosition(const uint16_t adc[BSP_LINE_SENSOR_COUNT],
     if (span == 0)
     {
       sensor_active_mask = 0U;
-      return false;
+      return frame;
     }
-
-    /* Convert ADC and thresholds to the same floor-to-line scale. */
     float scale = 1.0f / (float)span;
     float release = (float)((int32_t)cal->release_adc - cal->floor_adc) * scale;
     float detect = (float)((int32_t)cal->detect_adc - cal->floor_adc) * scale;
     if (release <= 0.0f || detect <= release || detect >= 1.0f)
     {
       sensor_active_mask = 0U;
-      return false;
+      return frame;
     }
 
-    float contrast = Clamp((float)((int32_t)adc[i] - cal->floor_adc) * scale, 0.0f, 1.0f);
-    app_line_follower_status.sensor_strength[i] = contrast;
-    uint8_t bit = (uint8_t)(1U << i);
-    float threshold = (sensor_active_mask & bit) ? release : detect;
-    if (contrast > threshold)
+    /* PDF Page 1: w_i = clip((V_i - V_white) / (V_black - V_white), 0, 1) */
+    float w = Clamp((float)((int32_t)adc[i] - cal->floor_adc) * scale, 0.0f, 1.0f);
+    app_line_follower_status.sensor_strength[i] = w;
+
+    uint8_t raw_bit = (uint8_t)(1U << i);
+    float threshold = (sensor_active_mask & raw_bit) ? release : detect;
+    bool is_black = (w > threshold);
+    if (is_black) active_raw |= raw_bit;
+
+    /* Order index 0..6 from physical LEFT (-39 mm) to physical RIGHT (+39 mm). */
+    unsigned ord = SS1_IS_LEFT ? i : (BSP_LINE_SENSOR_COUNT - 1U - i);
+    w_ord[ord] = w;
+    frame.total_weight += w;
+    if (is_black) active_ord |= (uint8_t)(1U << ord);
+  }
+  sensor_active_mask = active_raw;
+
+  if (active_ord == 0U)
+    return frame;
+
+  /* Identify all contiguous black clusters [start, end] from left to right. */
+  uint8_t c_start[4];
+  uint8_t c_end[4];
+  uint8_t c_count = 0U;
+  uint8_t max_w = 0U;
+  unsigned i = 0U;
+  while (i < BSP_LINE_SENSOR_COUNT)
+  {
+    if ((active_ord & (1U << i)) != 0U)
     {
-      float weight = (contrast - release) / (1.0f - release);
-      active |= bit;
-      weighted_sum += ((int)i - center) * weight;
-      total_weight += weight;
+      uint8_t s = (uint8_t)i;
+      while (i < BSP_LINE_SENSOR_COUNT && (active_ord & (1U << i)) != 0U) ++i;
+      uint8_t e = (uint8_t)(i - 1U);
+      uint8_t width = (uint8_t)(e - s + 1U);
+      if (width > max_w) max_w = width;
+      if (c_count < 4U)
+      {
+        c_start[c_count] = s;
+        c_end[c_count] = e;
+        ++c_count;
+      }
+    }
+    else
+    {
+      ++i;
     }
   }
-  sensor_active_mask = active;
-  if (active == 0U || active == BSP_LINE_SENSOR_ALL_MASK) return false;
+  frame.cluster_count = c_count;
+  frame.max_cluster_width = max_w;
 
-  /* A single line has one contiguous group of active sensors. */
-  unsigned contiguous = active;
-  while ((contiguous & 1U) == 0U) contiguous >>= 1U;
-  if ((contiguous & (contiguous + 1U)) != 0U) return false;
+  /* Select which sensors contribute to e2:
+   *  - 2+ clusters (Y-junction split): Left cluster for 1 kg, Right cluster for 2 kg.
+   *  - Single widening cluster (>= 4 sensors) at Y entry: bias toward outer 2 sensors
+   *    on the selected side so robot smoothly enters the chosen R800 branch.
+   *  - Normal single cluster: all sensors in the cluster. */
+  uint8_t sel_start = c_start[0];
+  uint8_t sel_end = c_end[0];
+  if (c_count >= 2U)
+  {
+    if (branch == APP_BRANCH_RIGHT)
+    {
+      sel_start = c_start[c_count - 1U];
+      sel_end = c_end[c_count - 1U];
+    }
+    else
+    {
+      sel_start = c_start[0];
+      sel_end = c_end[0];
+    }
+  }
+  else if (allow_widen_bias && (sel_end - sel_start + 1U) >= 4U)
+  {
+    if (branch == APP_BRANCH_LEFT)
+    {
+      sel_end = (uint8_t)(sel_start + 1U);
+    }
+    else if (branch == APP_BRANCH_RIGHT)
+    {
+      sel_start = (uint8_t)(sel_end - 1U);
+    }
+  }
 
-  float position = weighted_sum / (total_weight * (float)center);
-  *error = Clamp(SS1_IS_LEFT ? position : -position, -1.0f, 1.0f);
-  return true;
+  /* Weighted average e2 = sum(x_i * w_i) / sum(w_i) [m] (PDF Page 3). */
+  float num = 0.0f;
+  float den = 0.0f;
+  for (unsigned k = sel_start; k <= sel_end; ++k)
+  {
+    num += sensor_x_m[k] * w_ord[k];
+    den += w_ord[k];
+  }
+  if (den <= 1e-4f)
+    return frame;
+
+  frame.e2_m = Clamp(num / den, -0.039f, +0.039f);
+  frame.valid = true;
+  return frame;
 }
 
+/* ============================================================================
+ * 9. INNER SYNCHRONIZED SPEED LOOP (PI + Feedforward + Cross-Coupling Sync)
+ * ============================================================================ */
 static void DriveWheelsSynchronized(float left_target_cps, float right_target_cps,
                                     float dt, float max_duty)
 {
   const float targets_cps[2] = {left_target_cps, right_target_cps};
   const float u_max = MOTOR_SUPPLY_VOLTS * (max_duty / 1000.0f);
   float gain_scale = 1.0f;
-  if (app_line_follower_status.loadcell_calibrated &&
-      app_line_follower_status.loadcell_ok &&
-      app_line_follower_status.loadcell_grams >= HEAVY_LOAD_THRESHOLD_G)
+  if (selected_branch == APP_BRANCH_RIGHT ||
+      (app_line_follower_status.loadcell_calibrated &&
+       app_line_follower_status.loadcell_ok &&
+       app_line_follower_status.loadcell_grams >= HEAVY_LOAD_THRESHOLD_G))
   {
     gain_scale = HEAVY_LOAD_GAIN_SCALE;
   }
@@ -331,7 +546,6 @@ static void DriveWheelsSynchronized(float left_target_cps, float right_target_cp
       float ki = wheel->ki_v * gain_scale;
       float u_ff = SPEED_FF_SCALE * (w_ref[i] / wheel->km_rad_s_per_v);
       float u_unsat = u_ff + kp * err + wheel->integral_v;
-      /* Conditional integration anti-windup */
       if (!((u_unsat > u_max && err > 0.0f) || (u_unsat < 0.0f && err < 0.0f)))
       {
         wheel->integral_v = Clamp(wheel->integral_v + ki * err * dt, -u_max, u_max);
@@ -346,8 +560,7 @@ static void DriveWheelsSynchronized(float left_target_cps, float right_target_cp
   }
 
   /* Saturation-aware Koren cross-coupling synchronization on differential
-   * tracking error: (w_L - w_L_ref) - (w_R - w_R_ref). When running straight
-   * (w_L_ref == w_R_ref), this equals (w_L - w_R) directly. */
+   * velocity tracking error: (w_L - w_L_ref) - (w_R - w_R_ref). */
   float u_sync = 0.0f;
   if (both_active)
   {
@@ -385,6 +598,84 @@ static void DriveWheelsSynchronized(float left_target_cps, float right_target_cp
   }
 }
 
+/* ============================================================================
+ * 10. OUTER FULL STATE-FEEDBACK CONTROL STEP (PDF Pages 3-5)
+ * ============================================================================ */
+static void StepFullStateFeedback(float e2_m, float v_straight_mps, float dt)
+{
+  /* 1. Filtered derivative e2_dot_f (PDF Page 4):
+   *    alpha = tau_f / (tau_f + Ts)
+   *    e2_dot_f[k] = alpha * e2_dot_f[k-1] + (1 - alpha) * (e2[k] - e2[k-1]) / Ts */
+  if (fsf_initialized)
+  {
+    float alpha_d = FSF_E2_DOT_TAU_S / (FSF_E2_DOT_TAU_S + dt);
+    float e2_dot_raw = (e2_m - fsf_e2_prev_m) / dt;
+    fsf_e2_dot_f_mps = alpha_d * fsf_e2_dot_f_mps + (1.0f - alpha_d) * e2_dot_raw;
+  }
+  else
+  {
+    fsf_e2_dot_f_mps = 0.0f;
+    fsf_initialized = 1U;
+  }
+  fsf_e2_prev_m = e2_m;
+
+  /* 2. Actual vehicle v and yaw rate omega from encoders (PDF Pages 4-5):
+   *    v = r * (w_L + w_R) / 2,   omega = r * (w_L - w_R) / b   (+ = right turn) */
+  float w_L_meas = wheels[BSP_MOTOR_LEFT].speed * wheels[BSP_MOTOR_LEFT].rad_per_count;
+  float w_R_meas = wheels[BSP_MOTOR_RIGHT].speed * wheels[BSP_MOTOR_RIGHT].rad_per_count;
+  float v_meas = 0.5f * WHEEL_RADIUS_M * (w_L_meas + w_R_meas);
+  float omega_meas = (WHEEL_RADIUS_M / TRACK_WIDTH_B_M) * (w_L_meas - w_R_meas);
+
+  /* 3. Heading error e3 (PDF Page 3):
+   *    e3 = asin((e2_dot_f + d * omega) / v) */
+  float e3_rad = 0.0f;
+  if (v_meas > FSF_MIN_V_FOR_E3_MPS)
+  {
+    float sin_arg = Clamp((fsf_e2_dot_f_mps + LOOKAHEAD_D_M * omega_meas) / v_meas,
+                          -FSF_MAX_SIN_E3, FSF_MAX_SIN_E3);
+    e3_rad = asinf(sin_arg);
+  }
+
+  /* 4. Full State-Feedback + Integral action for zero steady-state curve error */
+  fsf_e2_int_m_s = Clamp(fsf_e2_int_m_s + e2_m * dt,
+                         -FSF_E2_INT_LIMIT_M_S, FSF_E2_INT_LIMIT_M_S);
+  float omega_ref = Clamp(FSF_K2_RAD_S_PER_M * e2_m +
+                          FSF_K3_PER_S * e3_rad +
+                          FSF_KI_RAD_PER_M_S2 * fsf_e2_int_m_s,
+                          -FSF_OMEGA_MAX_RAD_S, FSF_OMEGA_MAX_RAD_S);
+
+  /* 5. Dynamic cornering speed scaling (reduces v on R500/R800 to prevent saturation) */
+  float abs_w = omega_ref >= 0.0f ? omega_ref : -omega_ref;
+  float abs_e2 = e2_m >= 0.0f ? e2_m : -e2_m;
+  float v_cap = v_straight_mps < max_wheel_speed_mps ? v_straight_mps : max_wheel_speed_mps;
+  float v_ref = v_cap - V_DROP_PER_OMEGA * abs_w - V_DROP_PER_E2 * abs_e2;
+  float v_outer_limit = max_wheel_speed_mps - 0.5f * TRACK_WIDTH_B_M * abs_w;
+  if (v_ref > v_outer_limit) v_ref = v_outer_limit;
+  if (v_ref < V_MIN_CORNER_MPS) v_ref = V_MIN_CORNER_MPS;
+  if (v_ref > v_cap) v_ref = v_cap;
+
+  /* 6. Inverse kinematics matching PDF Page 4 convention (omega > 0 -> wL > wR) */
+  float v_L = Clamp(v_ref + 0.5f * TRACK_WIDTH_B_M * omega_ref, 0.0f, max_wheel_speed_mps);
+  float v_R = Clamp(v_ref - 0.5f * TRACK_WIDTH_B_M * omega_ref, 0.0f, max_wheel_speed_mps);
+  float left_cps = v_L / wheels[BSP_MOTOR_LEFT].meters_per_count;
+  float right_cps = v_R / wheels[BSP_MOTOR_RIGHT].meters_per_count;
+
+  /* 7. Inner synchronized speed loop */
+  DriveWheelsSynchronized(left_cps, right_cps, dt, MAX_DUTY_PERMILLE);
+
+  /* Telemetry */
+  app_line_follower_status.e2_mm = e2_m * 1000.0f;
+  app_line_follower_status.line_error = Clamp(e2_m / 0.039f, -1.0f, 1.0f);
+  app_line_follower_status.e2_dot_mps = fsf_e2_dot_f_mps;
+  app_line_follower_status.e3_rad = e3_rad;
+  app_line_follower_status.omega_ref_rad_s = omega_ref;
+  app_line_follower_status.v_ref_mps = v_ref;
+  app_line_follower_status.tracking = 1U;
+}
+
+/* ============================================================================
+ * 11. LIVE-EXPRESSION WHEEL PID TEST (Legacy debug trigger)
+ * ============================================================================ */
 static void FinishWheelTest(App_WheelPidTestState state)
 {
   StopTracking();
@@ -453,65 +744,51 @@ static bool UpdateWheelTest(uint32_t now_ms, float dt)
   return true;
 }
 
-static void StatusLedInit(void)
-{
-  __HAL_RCC_GPIOC_CLK_ENABLE();
-  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_SET); /* Active-low LED off */
-  GPIO_InitTypeDef gpio = {
-    .Pin = GPIO_PIN_13,
-    .Mode = GPIO_MODE_OUTPUT_PP,
-    .Pull = GPIO_NOPULL,
-    .Speed = GPIO_SPEED_FREQ_LOW,
-  };
-  HAL_GPIO_Init(GPIOC, &gpio);
-}
-
-static void StatusLedSet(bool on)
-{
-  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, on ? GPIO_PIN_RESET : GPIO_PIN_SET);
-}
-
-static void InitWheelControllers(void)
-{
-  for (unsigned i = 0; i < 2U; ++i)
-  {
-    const WheelConfig *config = &wheel_config[i];
-    wheels[i].meters_per_count = WHEEL_CIRCUMFERENCE_M / (float)config->counts_per_wheel_rev;
-    wheels[i].rad_per_count = (2.0f * 3.14159265f) / (float)config->counts_per_wheel_rev;
-    wheels[i].km_rad_s_per_v =
-        (config->gain_cps_per_pwm_fraction * wheels[i].rad_per_count) / MOTOR_SUPPLY_VOLTS;
-    wheels[i].ki_v = 1.0f / (wheels[i].km_rad_s_per_v * SPEED_LOOP_LAMBDA_S);
-    wheels[i].kp_v = wheels[i].ki_v * config->time_constant_s;
-    wheels[i].integral_v = 0.0f;
-  }
-}
-
+/* ============================================================================
+ * 12. MAIN LINE FOLLOWER + CARGO DISTRIBUTION MISSION (De bai 1)
+ * ============================================================================ */
 void App_LineFollower_Init(uint32_t now_ms)
 {
+  StatusLedInit();
   BSP_LineSensor_Init();
+#if ENABLE_LOADCELL
   BSP_LoadCell_Init();
+#endif
   app_line_follower_status = (App_LineFollowerStatus){0};
   app_wheel_pid_test_status = (App_WheelPidTestStatus){0};
-  app_line_follower_status.loadcell_calibrated = LOADCELL_COUNTS_PER_GRAM != 0.0f;
+  app_line_follower_status.loadcell_calibrated = (ENABLE_LOADCELL && LOADCELL_COUNTS_PER_GRAM != 0.0f);
   for (unsigned i = 0; i < BSP_LINE_SENSOR_COUNT; ++i)
     app_line_follower_status.sensor_adc_min[i] = UINT16_MAX;
 
-  /* Compute per-wheel model-matched PI + Feedforward gains in Volt units.
-   * G_m(s) = Km / (tau*s + 1) => Kp = tau / (Km * lambda), Ki = 1 / (Km * lambda). */
   InitWheelControllers();
 
-  /* The slower wheel sets the model-based straight-line limit at the PWM cap. */
   float left_max = wheel_config[BSP_MOTOR_LEFT].gain_cps_per_pwm_fraction *
                    wheels[BSP_MOTOR_LEFT].meters_per_count;
   float right_max = wheel_config[BSP_MOTOR_RIGHT].gain_cps_per_pwm_fraction *
                     wheels[BSP_MOTOR_RIGHT].meters_per_count;
   max_wheel_speed_mps = (left_max < right_max ? left_max : right_max) *
                         (MAX_DUTY_PERMILLE / 1000.0f);
-  cruise_speed_mps = Clamp(REQUESTED_CRUISE_MPS, 0.0f, max_wheel_speed_mps);
-  app_line_follower_status.requested_cruise_mps = REQUESTED_CRUISE_MPS;
-  app_line_follower_status.limited_cruise_mps = cruise_speed_mps;
+  app_line_follower_status.requested_cruise_mps = V_STRAIGHT_0KG_MPS;
+  app_line_follower_status.limited_cruise_mps =
+      Clamp(V_STRAIGHT_0KG_MPS, 0.0f, max_wheel_speed_mps);
 
   sensor_active_mask = 0U;
+  mission_state = APP_MISSION_START_WAIT;
+  selected_branch = APP_BRANCH_NONE;
+  mission_state_started_ms = now_ms;
+  line_lost_ms = 0U;
+  load_bar_ticks = 0U;
+  distance_m = 0.0f;
+  distance_at_load_m = 0.0f;
+  load_stable_active = 0U;
+  load_stable_started_ms = now_ms;
+  load_stable_ref_g = 0.0f;
+  load_stable_sum_g = 0.0f;
+  load_stable_count = 0U;
+  last_valid_e2_m = 0.0f;
+  app_line_follower_status.mission_state = mission_state;
+  app_line_follower_status.selected_branch = selected_branch;
+
   StopTracking();
   ResetEncoderSamples();
   sampled_ms = now_ms;
@@ -519,11 +796,15 @@ void App_LineFollower_Init(uint32_t now_ms)
 
 void App_LineFollower_Update(uint32_t now_ms)
 {
+  UpdateMissionLed(now_ms);
+
   uint32_t elapsed_ms = now_ms - sampled_ms;
   if (elapsed_ms < CONTROL_PERIOD_MS) return;
   sampled_ms = now_ms;
   app_line_follower_status.sample_ms = now_ms;
+#if ENABLE_LOADCELL
   UpdateLoadCell(now_ms);
+#endif
 
   if (elapsed_ms > MAX_CONTROL_GAP_MS)
   {
@@ -541,6 +822,7 @@ void App_LineFollower_Update(uint32_t now_ms)
 
   float dt = (float)elapsed_ms * 0.001f;
   UpdateWheelSpeeds(dt);
+
   uint16_t adc[BSP_LINE_SENSOR_COUNT];
   bool adc_ok = BSP_LineSensor_Read(adc);
   app_line_follower_status.adc_ok = adc_ok;
@@ -555,48 +837,219 @@ void App_LineFollower_Update(uint32_t now_ms)
         app_line_follower_status.sensor_adc_max[i] = adc[i];
     }
   }
+  else
+  {
+    sensor_active_mask = 0U;
+  }
 
-  float error = 0.0f;
-  if (!adc_ok) sensor_active_mask = 0U;
-  bool line_valid = adc_ok && EstimateLinePosition(adc, &error);
+  bool allow_widen_bias = (mission_state == APP_MISSION_TO_BRANCH) &&
+                          (app_line_follower_status.distance_since_load_m >= Y_WIDEN_ENABLE_DIST_M);
+  LineFrame frame = {0};
+  if (adc_ok)
+    frame = ProcessLineSensors(adc, selected_branch, allow_widen_bias);
+
   app_line_follower_status.sensor_mask = sensor_active_mask;
   app_line_follower_status.sensor_seen_mask |= sensor_active_mask;
-  app_line_follower_status.line_error = error;
+  app_line_follower_status.cluster_count = frame.cluster_count;
+  app_line_follower_status.mission_state = mission_state;
+  app_line_follower_status.selected_branch = selected_branch;
+
   if (UpdateWheelTest(now_ms, dt)) return;
-  if (!line_valid)
+
+  /* Finished state: remain safely stopped until MCU reset. */
+  if (mission_state == APP_MISSION_FINISHED)
   {
     StopTracking();
     return;
   }
 
-  if (valid_samples < LINE_CONFIRM_SAMPLES)
+  /* State 0: Startup wait (1.0 s) + 3 consecutive valid line frames. */
+  if (mission_state == APP_MISSION_START_WAIT)
   {
+    StopTracking();
+    if ((now_ms - mission_state_started_ms) < START_WAIT_MS || !frame.valid)
+    {
+      valid_samples = 0U;
+      return;
+    }
     ++valid_samples;
-    if (valid_samples < LINE_CONFIRM_SAMPLES) return;
+    if (valid_samples >= LINE_CONFIRM_SAMPLES)
+    {
+      mission_state = APP_MISSION_TO_LOADING;
+      mission_state_started_ms = now_ms;
+      load_bar_ticks = 0U;
+      line_lost_ms = 0U;
+      ResetOuterFsf();
+      app_line_follower_status.mission_state = mission_state;
+    }
+    return;
   }
 
-  /* Hold the outer-loop correction between its updates. The inner speed
-   * loops continue to read encoders and adjust PWM every control tick. */
-  uint32_t line_elapsed_ms = now_ms - line_sampled_ms;
-  if (!line_pid.initialized || line_elapsed_ms >= LINE_CONTROL_PERIOD_MS)
+  /* State 2: Stopped at Loading Zone (50x26 mm bar), waiting for 1 kg or 2 kg load. */
+  if (mission_state == APP_MISSION_WAIT_LOAD)
   {
-    float line_dt = (float)(line_pid.initialized ? line_elapsed_ms : LINE_CONTROL_PERIOD_MS)
-                    * 0.001f;
-    float limit = Clamp(cruise_speed_mps, 0.0f, 0.5f * max_wheel_speed_mps);
-    line_correction_mps = UpdatePid(&line_pid, &line_gains, error, error, line_dt,
-                                    -limit, limit);
-    line_sampled_ms = now_ms;
+    StopTracking();
+    if (app_line_follower_status.loadcell_calibrated)
+    {
+      if (app_line_follower_status.loadcell_ok &&
+          app_line_follower_status.loadcell_grams >= LOADCELL_MIN_DETECT_G)
+      {
+        float g = app_line_follower_status.loadcell_grams;
+        if (!load_stable_active)
+        {
+          load_stable_active = 1U;
+          load_stable_started_ms = now_ms;
+          load_stable_ref_g = g;
+          load_stable_sum_g = g;
+          load_stable_count = 1U;
+        }
+        else if (fabsf(g - load_stable_ref_g) <= LOADCELL_STABLE_BAND_G)
+        {
+          load_stable_sum_g += g;
+          ++load_stable_count;
+          if ((now_ms - load_stable_started_ms) >= LOADCELL_STABLE_MS)
+          {
+            float avg_g = load_stable_sum_g / (float)load_stable_count;
+            selected_branch = (avg_g < LOADCELL_CLASS_THRESHOLD_G) ?
+                              APP_BRANCH_LEFT : APP_BRANCH_RIGHT;
+            distance_at_load_m = distance_m;
+            mission_state = APP_MISSION_LEAVE_LOADING;
+            mission_state_started_ms = now_ms;
+            line_lost_ms = 0U;
+            ResetOuterFsf();
+          }
+        }
+        else
+        {
+          /* Weight still fluctuating (hand placing box) -> restart stability window. */
+          load_stable_started_ms = now_ms;
+          load_stable_ref_g = g;
+          load_stable_sum_g = g;
+          load_stable_count = 1U;
+        }
+      }
+      else
+      {
+        load_stable_active = 0U;
+      }
+    }
+    else
+    {
+      /* HX711 not calibrated yet: hold 3 s at loading bar then continue with default branch. */
+      if ((now_ms - mission_state_started_ms) >= UNCAIBRATED_WAIT_MS)
+      {
+        selected_branch = UNCAIBRATED_DEFAULT_BRANCH;
+        distance_at_load_m = distance_m;
+        mission_state = APP_MISSION_LEAVE_LOADING;
+        mission_state_started_ms = now_ms;
+        line_lost_ms = 0U;
+        ResetOuterFsf();
+      }
+    }
+    app_line_follower_status.mission_state = mission_state;
+    app_line_follower_status.selected_branch = selected_branch;
+    return;
   }
 
-  /* Preserve the requested speed difference with both targets in range. */
-  float magnitude = line_correction_mps >= 0.0f ? line_correction_mps : -line_correction_mps;
-  float base = Clamp(cruise_speed_mps, 0.0f, max_wheel_speed_mps - magnitude);
-  float left_cps = (base + line_correction_mps) / wheels[BSP_MOTOR_LEFT].meters_per_count;
-  float right_cps = (base - line_correction_mps) / wheels[BSP_MOTOR_RIGHT].meters_per_count;
-  DriveWheelsSynchronized(left_cps, right_cps, dt, MAX_DUTY_PERMILLE);
-  app_line_follower_status.tracking = 1U;
+  /* Handle line-lost / end-of-track detection during driving states. */
+  if (!frame.valid)
+  {
+    line_lost_ms += elapsed_ms;
+    /* In final stretch after Y-branch: end of line means we reached "Ket thuc"! */
+    if (mission_state == APP_MISSION_TO_BRANCH &&
+        app_line_follower_status.distance_since_load_m >= FINISH_ENABLE_DIST_M &&
+        line_lost_ms >= FINISH_LINE_END_MS)
+    {
+      mission_state = APP_MISSION_FINISHED;
+      app_line_follower_status.mission_state = mission_state;
+      StopTracking();
+      return;
+    }
+    /* Brief recovery hold for transient glitch; stop safely if truly off-line. */
+    if (line_lost_ms <= LINE_LOST_GRACE_MS && mission_state != APP_MISSION_LINE_LOST)
+    {
+      float hold_e2 = (last_valid_e2_m >= 0.0f) ? +0.039f : -0.039f;
+      StepFullStateFeedback(hold_e2, V_MIN_CORNER_MPS, dt);
+      return;
+    }
+    mission_state = APP_MISSION_LINE_LOST;
+    app_line_follower_status.mission_state = mission_state;
+    StopTracking();
+    return;
+  }
+
+  line_lost_ms = 0U;
+  last_valid_e2_m = frame.e2_m;
+
+  /* Resume automatically if line re-enters sensor array after LINE_LOST. */
+  if (mission_state == APP_MISSION_LINE_LOST)
+  {
+    mission_state = (selected_branch == APP_BRANCH_NONE) ?
+                    APP_MISSION_TO_LOADING : APP_MISSION_TO_BRANCH;
+    mission_state_started_ms = now_ms;
+    ResetOuterFsf();
+  }
+
+  /* State 1: Start -> Loading Zone. Detect 50x26 mm cross-bar. */
+  if (mission_state == APP_MISSION_TO_LOADING)
+  {
+    bool is_cross_bar = (distance_m >= LOAD_BAR_MIN_DIST_M) &&
+                        (frame.max_cluster_width >= LOAD_BAR_MIN_SENSORS ||
+                         frame.total_weight >= LOAD_BAR_MIN_WEIGHT);
+    if (is_cross_bar)
+    {
+      ++load_bar_ticks;
+      if (load_bar_ticks >= LOAD_BAR_CONFIRM_TICKS)
+      {
+        mission_state = APP_MISSION_WAIT_LOAD;
+        mission_state_started_ms = now_ms;
+        load_stable_active = 0U;
+        app_line_follower_status.mission_state = mission_state;
+        StopTracking();
+        return;
+      }
+    }
+    else
+    {
+      load_bar_ticks = 0U;
+    }
+    StepFullStateFeedback(frame.e2_m, V_STRAIGHT_0KG_MPS, dt);
+    return;
+  }
+
+  /* State 3: Leave Loading Zone cleanly past the 50x26 mm cross-bar. */
+  if (mission_state == APP_MISSION_LEAVE_LOADING)
+  {
+    if (app_line_follower_status.distance_since_load_m >= LEAVE_LOADING_MIN_DIST_M &&
+        frame.max_cluster_width < LOAD_BAR_MIN_SENSORS)
+    {
+      mission_state = APP_MISSION_TO_BRANCH;
+      mission_state_started_ms = now_ms;
+      app_line_follower_status.mission_state = mission_state;
+    }
+    StepFullStateFeedback(frame.e2_m, V_LEAVE_LOADING_MPS, dt);
+    return;
+  }
+
+  /* State 4: R500 U-turn -> Y-Branch (1 kg Left / 2 kg Right) -> Final Straight -> Finish. */
+  if (app_line_follower_status.distance_since_load_m >= FINISH_ENABLE_DIST_M &&
+      frame.max_cluster_width >= 5U)
+  {
+    /* Optional finish cross-bar if present at the goal zone. */
+    mission_state = APP_MISSION_FINISHED;
+    app_line_follower_status.mission_state = mission_state;
+    StopTracking();
+    return;
+  }
+
+  float v_straight = (selected_branch == APP_BRANCH_RIGHT) ?
+                     V_STRAIGHT_2KG_MPS : V_STRAIGHT_1KG_MPS;
+  StepFullStateFeedback(frame.e2_m, v_straight, dt);
 }
 
+/* ============================================================================
+ * 13. STANDALONE INNER-LOOP SYNCHRONIZED SPEED TEST (APP_BOOT_INNER_SYNC)
+ * ============================================================================ */
 void App_InnerSync_Init(uint32_t now_ms)
 {
   StatusLedInit();
@@ -609,6 +1062,8 @@ void App_InnerSync_Init(uint32_t now_ms)
   inner_sync_started_ms = now_ms;
   inner_sync_state_started_ms = now_ms;
   inner_sync_phase = 0U;
+  inner_sync_enc_id[0] = 0U;
+  inner_sync_enc_id[1] = 1U;
   inner_sync_enc_sign[0] = wheel_config[0].encoder_sign;
   inner_sync_enc_sign[1] = wheel_config[1].encoder_sign;
   for (unsigned i = 0; i < 2U; ++i)
@@ -622,21 +1077,21 @@ void App_InnerSync_Init(uint32_t now_ms)
 void App_InnerSync_Update(uint32_t now_ms)
 {
   /* Visual status on BlackPill onboard LED (PC13, active-low):
-   *  - Phase 0 (Wait 1s):               fast blink (100 ms)
-   *  - Phase 1 (Detect / waiting enc):  double-blink (45% open-loop)
-   *  - Phase 2 (Closed-loop sync):      solid ON (9.23 rad/s = 0.30 m/s) */
-  if (inner_sync_phase == 0U)
+   *  - Phases 0..4 (Wait / auto-map M0 & M1): fast blink (100 ms)
+   *  - Phase 5 (Closed-loop sync active):     solid ON
+   *  - Phase 6 (Encoder missing fallback):    double-blink */
+  if (inner_sync_phase < 5U)
   {
     StatusLedSet(((now_ms / 100U) & 1U) != 0U);
   }
-  else if (inner_sync_phase == 1U)
+  else if (inner_sync_phase == 5U)
   {
-    uint32_t t = now_ms % 1000U;
-    StatusLedSet((t < 100U) || (t >= 200U && t < 300U));
+    StatusLedSet(true);
   }
   else
   {
-    StatusLedSet(true);
+    uint32_t t = now_ms % 1000U;
+    StatusLedSet((t < 100U) || (t >= 200U && t < 300U));
   }
 
   uint32_t elapsed_ms = now_ms - sampled_ms;
@@ -650,19 +1105,25 @@ void App_InnerSync_Update(uint32_t now_ms)
     app_line_follower_status.duty_permille[1],
   };
 
-  /* Read encoders directly (BSP_MOTOR_LEFT = TIM4, BSP_MOTOR_RIGHT = TIM1). */
+  /* Always read both hardware encoder timers via BSP_Motor_ReadEncoder(0/1). */
   uint16_t raw_cnt[2];
   int32_t raw_delta[2];
+  for (unsigned t = 0; t < 2U; ++t)
+  {
+    raw_cnt[t] = BSP_Motor_ReadEncoder((BSP_MotorId)t);
+    raw_delta[t] = BSP_Motor_EncoderDelta(raw_cnt[t], inner_sync_prev_raw[t]);
+    inner_sync_prev_raw[t] = raw_cnt[t];
+  }
+
+  /* Map each motor i to its auto-detected encoder channel inner_sync_enc_id[i]. */
   float alpha = dt / (SPEED_FILTER_TAU_S + dt);
   for (unsigned i = 0; i < 2U; ++i)
   {
+    uint8_t tid = (inner_sync_enc_id[i] <= 1U) ? inner_sync_enc_id[i] : (uint8_t)i;
     WheelState *wheel = &wheels[i];
-    raw_cnt[i] = BSP_Motor_ReadEncoder((BSP_MotorId)i);
-    raw_delta[i] = BSP_Motor_EncoderDelta(raw_cnt[i], inner_sync_prev_raw[i]);
-    inner_sync_prev_raw[i] = raw_cnt[i];
-    wheel->previous_count = raw_cnt[i];
-    wheel->delta = raw_delta[i] * inner_sync_enc_sign[i];
-    app_line_follower_status.encoder_count[i] = raw_cnt[i];
+    wheel->previous_count = raw_cnt[tid];
+    wheel->delta = raw_delta[tid] * inner_sync_enc_sign[i];
+    app_line_follower_status.encoder_count[i] = raw_cnt[tid];
     float speed = (float)wheel->delta / dt;
     wheel->speed += alpha * (speed - wheel->speed);
     app_line_follower_status.measured_counts_per_second[i] = wheel->speed;
@@ -672,19 +1133,21 @@ void App_InnerSync_Update(uint32_t now_ms)
       0.5f * (app_line_follower_status.measured_wheel_mps[BSP_MOTOR_LEFT] +
               app_line_follower_status.measured_wheel_mps[BSP_MOTOR_RIGHT]);
 
-  /* Log first 1200 samples (12 s) in App_MotorStepSample format. */
+  /* Log up to 1200 samples (12 s) in App_MotorStepSample format. */
   uint32_t idx = app_motor_test_status.log_count;
   if (idx < 1200U && idx < APP_STEP_LOG_CAPACITY)
   {
+    uint8_t tid0 = (inner_sync_enc_id[0] <= 1U) ? inner_sync_enc_id[0] : 0U;
+    uint8_t tid1 = (inner_sync_enc_id[1] <= 1U) ? inner_sync_enc_id[1] : 1U;
     volatile App_MotorStepSample *s = &app_motor_step_log[idx];
     s->time_ms = now_ms - inner_sync_started_ms;
     s->elapsed_ms = elapsed_ms;
     s->duty_permille[0] = prev_duty[0];
     s->duty_permille[1] = prev_duty[1];
-    s->encoder_delta[0] = raw_delta[0];
-    s->encoder_delta[1] = raw_delta[1];
-    s->encoder_count[0] = raw_cnt[0];
-    s->encoder_count[1] = raw_cnt[1];
+    s->encoder_delta[0] = raw_delta[tid0];
+    s->encoder_delta[1] = raw_delta[tid1];
+    s->encoder_count[0] = raw_cnt[tid0];
+    s->encoder_count[1] = raw_cnt[tid1];
     app_motor_test_status.log_count = idx + 1U;
     if (elapsed_ms > CONTROL_PERIOD_MS) ++app_motor_test_status.late_samples;
   }
@@ -704,45 +1167,136 @@ void App_InnerSync_Update(uint32_t now_ms)
     return;
   }
 
-  /* Phase 1: Spin both wheels gently at 45% for 300 ms to confirm encoder signs. */
+  /* Phase 1: Spin ONLY Motor 0 (PA15) at 45% to detect which encoder belongs to it. */
   if (inner_sync_phase == 1U)
   {
-    for (unsigned i = 0; i < 2U; ++i)
-    {
-      int16_t d = (int16_t)(INNER_SYNC_DETECT_DUTY_PERMILLE * wheel_config[i].duty_sign);
-      BSP_Motor_SetDuty((BSP_MotorId)i, d);
-      app_line_follower_status.duty_permille[i] = d;
-      inner_sync_probe_counts[i] += raw_delta[i];
-    }
+    int16_t d0 = (int16_t)(INNER_SYNC_DETECT_DUTY_PERMILLE * wheel_config[0].duty_sign);
+    BSP_Motor_SetDuty(BSP_MOTOR_LEFT, d0);
+    BSP_Motor_SetDuty(BSP_MOTOR_RIGHT, 0);
+    app_line_follower_status.duty_permille[0] = d0;
+    app_line_follower_status.duty_permille[1] = 0;
+    inner_sync_probe_counts[0] += raw_delta[0];
+    inner_sync_probe_counts[1] += raw_delta[1];
 
     if (phase_elapsed >= INNER_SYNC_DETECT_MS)
     {
       int32_t a0 = inner_sync_probe_counts[0] < 0 ? -inner_sync_probe_counts[0] : inner_sync_probe_counts[0];
       int32_t a1 = inner_sync_probe_counts[1] < 0 ? -inner_sync_probe_counts[1] : inner_sync_probe_counts[1];
-      if (a0 >= INNER_SYNC_MIN_DETECT_COUNTS && a1 >= INNER_SYNC_MIN_DETECT_COUNTS)
+      if (a0 >= a1 && a0 >= INNER_SYNC_MIN_DETECT_COUNTS)
       {
+        inner_sync_enc_id[0] = 0U;
         inner_sync_enc_sign[0] = inner_sync_probe_counts[0] >= 0 ? 1 : -1;
-        inner_sync_enc_sign[1] = inner_sync_probe_counts[1] >= 0 ? 1 : -1;
-        sync_integral_rad = 0.0f;
-        wheels[0].integral_v = 0.0f;
-        wheels[1].integral_v = 0.0f;
-        wheels[0].speed = (float)a0 / ((float)phase_elapsed * 0.001f);
-        wheels[1].speed = (float)a1 / ((float)phase_elapsed * 0.001f);
-        app_wheel_pid_test_status = (App_WheelPidTestStatus){ .state = APP_WHEEL_PID_RUNNING };
-        inner_sync_phase = 2U;
-        inner_sync_state_started_ms = now_ms;
+      }
+      else if (a1 > a0 && a1 >= INNER_SYNC_MIN_DETECT_COUNTS)
+      {
+        inner_sync_enc_id[0] = 1U;
+        inner_sync_enc_sign[0] = inner_sync_probe_counts[1] >= 0 ? 1 : -1;
       }
       else
       {
-        inner_sync_probe_counts[0] = 0;
-        inner_sync_probe_counts[1] = 0;
-        inner_sync_state_started_ms = now_ms;
+        inner_sync_enc_id[0] = 0xFFU;
       }
+      BSP_Motor_StopAll();
+      app_line_follower_status.duty_permille[0] = 0;
+      app_line_follower_status.duty_permille[1] = 0;
+      inner_sync_phase = 2U;
+      inner_sync_state_started_ms = now_ms;
     }
     return;
   }
 
-  /* Phase 2: Continuous closed-loop synchronized speed at 9.23 rad/s (0.30 m/s). */
+  /* Phase 2: Brief coast stop between Motor 0 and Motor 1 probes. */
+  if (inner_sync_phase == 2U)
+  {
+    if (phase_elapsed >= INNER_SYNC_COAST_MS)
+    {
+      inner_sync_probe_counts[0] = 0;
+      inner_sync_probe_counts[1] = 0;
+      inner_sync_phase = 3U;
+      inner_sync_state_started_ms = now_ms;
+    }
+    return;
+  }
+
+  /* Phase 3: Spin ONLY Motor 1 (PB3) at 45% to detect which encoder belongs to it. */
+  if (inner_sync_phase == 3U)
+  {
+    int16_t d1 = (int16_t)(INNER_SYNC_DETECT_DUTY_PERMILLE * wheel_config[1].duty_sign);
+    BSP_Motor_SetDuty(BSP_MOTOR_LEFT, 0);
+    BSP_Motor_SetDuty(BSP_MOTOR_RIGHT, d1);
+    app_line_follower_status.duty_permille[0] = 0;
+    app_line_follower_status.duty_permille[1] = d1;
+    inner_sync_probe_counts[0] += raw_delta[0];
+    inner_sync_probe_counts[1] += raw_delta[1];
+
+    if (phase_elapsed >= INNER_SYNC_DETECT_MS)
+    {
+      int32_t a0 = inner_sync_probe_counts[0] < 0 ? -inner_sync_probe_counts[0] : inner_sync_probe_counts[0];
+      int32_t a1 = inner_sync_probe_counts[1] < 0 ? -inner_sync_probe_counts[1] : inner_sync_probe_counts[1];
+      if (a0 >= a1 && a0 >= INNER_SYNC_MIN_DETECT_COUNTS)
+      {
+        inner_sync_enc_id[1] = 0U;
+        inner_sync_enc_sign[1] = inner_sync_probe_counts[0] >= 0 ? 1 : -1;
+      }
+      else if (a1 > a0 && a1 >= INNER_SYNC_MIN_DETECT_COUNTS)
+      {
+        inner_sync_enc_id[1] = 1U;
+        inner_sync_enc_sign[1] = inner_sync_probe_counts[1] >= 0 ? 1 : -1;
+      }
+      else
+      {
+        inner_sync_enc_id[1] = 0xFFU;
+      }
+      BSP_Motor_StopAll();
+      app_line_follower_status.duty_permille[0] = 0;
+      app_line_follower_status.duty_permille[1] = 0;
+      inner_sync_phase = 4U;
+      inner_sync_state_started_ms = now_ms;
+    }
+    return;
+  }
+
+  /* Phase 4: Coast stop, then validate mapping and enter Phase 5 or Phase 6. */
+  if (inner_sync_phase == 4U)
+  {
+    if (phase_elapsed >= INNER_SYNC_COAST_MS)
+    {
+      if (inner_sync_enc_id[0] <= 1U && inner_sync_enc_id[1] <= 1U &&
+          inner_sync_enc_id[0] != inner_sync_enc_id[1])
+      {
+        sync_integral_rad = 0.0f;
+        wheels[0].integral_v = 0.0f;
+        wheels[1].integral_v = 0.0f;
+        wheels[0].speed = 0.0f;
+        wheels[1].speed = 0.0f;
+        app_wheel_pid_test_status = (App_WheelPidTestStatus){ .state = APP_WHEEL_PID_RUNNING };
+        inner_sync_phase = 5U;
+      }
+      else
+      {
+        inner_sync_enc_id[0] = 0U;
+        inner_sync_enc_id[1] = 1U;
+        app_wheel_pid_test_status = (App_WheelPidTestStatus){ .state = APP_WHEEL_PID_ENCODER_FAULT };
+        inner_sync_phase = 6U;
+      }
+      inner_sync_state_started_ms = now_ms;
+    }
+    return;
+  }
+
+  /* Phase 6: Encoder missing/fault fallback — safe 50% open-loop (LED double-blink). */
+  if (inner_sync_phase == 6U)
+  {
+    for (unsigned i = 0; i < 2U; ++i)
+    {
+      int16_t d = (int16_t)(500 * wheel_config[i].duty_sign);
+      BSP_Motor_SetDuty((BSP_MotorId)i, d);
+      app_line_follower_status.duty_permille[i] = d;
+    }
+    return;
+  }
+
+  /* Phase 5: Continuous closed-loop synchronized speed at 9.23 rad/s (0.30 m/s). */
   app_wheel_pid_test_status.elapsed_ms = phase_elapsed;
   for (unsigned i = 0; i < 2U; ++i)
   {
@@ -761,5 +1315,82 @@ void App_InnerSync_Update(uint32_t now_ms)
     if (duty < 0) duty = -duty;
     if (duty > app_wheel_pid_test_status.peak_duty_permille[i])
       app_wheel_pid_test_status.peak_duty_permille[i] = duty;
+  }
+}
+
+/* ============================================================================
+ * 14. CONTINUOUS LINE-SENSOR INTERACTION TEST (APP_BOOT_LINE_TEST)
+ *     No start-line lock, no cross-bar stop, no line-lost stop.
+ * ============================================================================ */
+void App_LineTest_Init(uint32_t now_ms)
+{
+  App_LineFollower_Init(now_ms);
+  mission_state_started_ms = now_ms;
+  sampled_ms = now_ms;
+}
+
+void App_LineTest_Update(uint32_t now_ms)
+{
+  uint32_t elapsed_ms = now_ms - sampled_ms;
+  if (elapsed_ms < CONTROL_PERIOD_MS) return;
+  sampled_ms = now_ms;
+  app_line_follower_status.sample_ms = now_ms;
+
+  float dt = (float)elapsed_ms * 0.001f;
+  UpdateWheelSpeeds(dt);
+
+  uint16_t adc[BSP_LINE_SENSOR_COUNT];
+  bool adc_ok = BSP_LineSensor_Read(adc);
+  app_line_follower_status.adc_ok = adc_ok;
+  if (adc_ok)
+  {
+    for (unsigned i = 0; i < BSP_LINE_SENSOR_COUNT; ++i)
+    {
+      app_line_follower_status.sensor_adc[i] = adc[i];
+      if (adc[i] < app_line_follower_status.sensor_adc_min[i])
+        app_line_follower_status.sensor_adc_min[i] = adc[i];
+      if (adc[i] > app_line_follower_status.sensor_adc_max[i])
+        app_line_follower_status.sensor_adc_max[i] = adc[i];
+    }
+  }
+  else
+  {
+    sensor_active_mask = 0U;
+  }
+
+  LineFrame frame = {0};
+  if (adc_ok)
+    frame = ProcessLineSensors(adc, APP_BRANCH_LEFT, false);
+
+  app_line_follower_status.sensor_mask = sensor_active_mask;
+  app_line_follower_status.sensor_seen_mask |= sensor_active_mask;
+  app_line_follower_status.cluster_count = frame.cluster_count;
+
+  /* Brief 1 s startup wait after reset */
+  if ((now_ms - mission_state_started_ms) < START_WAIT_MS)
+  {
+    StatusLedSet(((now_ms / 100U) & 1U) != 0U);
+    StopTracking();
+    return;
+  }
+
+  if (frame.valid)
+  {
+    /* Black line detected -> LED solid ON, steer live with Full State-Feedback */
+    StatusLedSet(true);
+    StepFullStateFeedback(frame.e2_m, 0.26f, dt);
+  }
+  else
+  {
+    /* No line seen -> LED blinks (250 ms), keep both wheels running straight at 0.22 m/s */
+    StatusLedSet(((now_ms / 250U) & 1U) != 0U);
+    ResetOuterFsf();
+    float target_cps_l = 0.22f / wheels[BSP_MOTOR_LEFT].meters_per_count;
+    float target_cps_r = 0.22f / wheels[BSP_MOTOR_RIGHT].meters_per_count;
+    DriveWheelsSynchronized(target_cps_l, target_cps_r, dt, MAX_DUTY_PERMILLE);
+    app_line_follower_status.e2_mm = 0.0f;
+    app_line_follower_status.line_error = 0.0f;
+    app_line_follower_status.v_ref_mps = 0.22f;
+    app_line_follower_status.tracking = 0U;
   }
 }
